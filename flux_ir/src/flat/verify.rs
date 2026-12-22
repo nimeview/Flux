@@ -1,4 +1,4 @@
-use super::{FlatFn, FlatProgram, Op};
+use super::{FlatFn, FlatProgram, Op, Step};
 
 /// Checks that `f` cannot leave its registers, its code, or `program`'s
 /// tables. The interpreter does not check these again.
@@ -21,7 +21,7 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
     let regs = usize::from(f.regs);
     let one = |r: u16| usize::from(r) < regs;
     let span = |a: u16, n: usize| usize::from(a) + n <= regs;
-    let name = |n: u16| usize::from(n) < program.names.len();
+    let name = |n: u16| usize::from(n) < f.names.len();
     for (at, op) in f.code.iter().enumerate() {
         if op.target().is_some_and(|t| usize::from(t) >= f.code.len()) {
             return fail(at, "jump out of the code");
@@ -37,7 +37,21 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             | Op::ToInt { d, a }
             | Op::ToFloat { d, a }
             | Op::Len { d, a }
-            | Op::Sqrt { d, a } => one(d) && one(a),
+            | Op::Sqrt { d, a }
+            | Op::Wrap { d, a, .. }
+            | Op::Payload { d, a } => one(d) && one(a),
+            Op::Unwrap { a, .. } => one(a),
+            Op::Variant { d, e } => one(d) && usize::from(e) < program.variants.len(),
+            Op::Enum { d, a, e } => one(d) && one(a) && usize::from(e) < program.variants.len(),
+            Op::JumpVariant { a, n, .. } => one(a) && name(n),
+            Op::IndexField { f, d, a, i } => one(d) && one(a) && one(i) && name(f.into()),
+            Op::SetPlace { p, a, i, v } => f.places.get(usize::from(p)).is_some_and(|p| {
+                let keys = p.keys();
+                let apart = !(usize::from(i)..usize::from(i) + keys).contains(&usize::from(a));
+                let named =
+                    |s: &Step| matches!(s, Step::Index) || matches!(s, Step::Field(n) if name(*n));
+                one(a) && one(v) && span(i, keys) && apart && p.0.iter().all(named)
+            }),
             Op::Small { d, .. } => one(d),
             Op::Const { d, k } => one(d) && usize::from(k) < program.consts.len(),
             Op::Drop { a, n } => span(a, usize::from(n)),
@@ -51,7 +65,10 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             | Op::Index { d, a, i: b } => one(d) && one(a) && one(b),
             // It holds both `a` and `i` at once.
             Op::SetIndex { a, i, v } => one(a) && one(i) && one(v) && a != i,
-            Op::Cast { d, a, ty: n } | Op::Field { d, a, f: n } => one(d) && one(a) && name(n),
+            Op::Cast { d, a, ty: n }
+            | Op::Field { d, a, f: n }
+            | Op::IsVariant { d, a, n }
+            | Op::PayloadField { d, a, f: n } => one(d) && one(a) && name(n),
             Op::Jump { .. } => true,
             Op::JumpIf { a, .. }
             | Op::JumpCmpSmall { a, .. }
@@ -63,10 +80,10 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             Op::Array { d, a, n } => one(d) && span(a, usize::from(n)),
             Op::Struct { d, a, s } => {
                 one(d)
-                    && program
-                        .shapes
-                        .get(usize::from(s))
-                        .is_some_and(|s| span(a, s.fields.len()))
+                    && program.shapes.get(usize::from(s)).is_some_and(|s| {
+                        let n = s.fields.len();
+                        span(a, n) && s.fields.iter().all(|(_, at)| usize::from(*at) < n)
+                    })
             }
             Op::ForStart { a } => span(a, 2),
             Op::ForNext { d, a, .. } => one(d) && span(a, 2),
@@ -80,6 +97,12 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
                         .is_some_and(|&n| span(a, usize::from(n)))
             }
             Op::CallNamed {
+                argc,
+                d,
+                a,
+                name: n,
+            }
+            | Op::Library {
                 argc,
                 d,
                 a,

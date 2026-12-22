@@ -245,6 +245,20 @@ impl<'a> Slots<'a> {
                     }
                 }
                 Inst::BindLocal { name, slot } => *slot = self.slot(name),
+                // Shared names make finding a field or variant a comparison
+                // of pointers.
+                Inst::MakeUserStruct { type_name, fields } => {
+                    *type_name = flux_value::intern_name(type_name);
+                    for field in fields {
+                        *field = flux_value::intern_name(field);
+                    }
+                }
+                Inst::MakeUserEnum {
+                    type_name, variant, ..
+                } => {
+                    *type_name = flux_value::intern_name(type_name);
+                    *variant = flux_value::intern_name(variant);
+                }
                 Inst::Block(stmts) => self.rewrite_stmts(stmts),
                 Inst::ShortAnd(inner) | Inst::ShortOr(inner) => self.rewrite_code(inner),
                 Inst::LazyIf {

@@ -644,19 +644,7 @@ impl Executor {
             return self.call_timer(name, args);
         }
         if flux_std::is_builtin_fn(name) {
-            match flux_std::call_builtin_checked(name, args) {
-                Some(Ok(result)) => return result,
-                Some(Err(e)) => {
-                    self.raise(e);
-                    return RuntimeValue::Unit;
-                }
-                None => {}
-            }
-            debug_assert_vm(
-                false,
-                &format!("builtin `{name}` returned None (invalid arguments?)"),
-            );
-            return RuntimeValue::Unit;
+            return self.call_library(name, args);
         }
         // A user function: no user function shares a library function's
         // name (lowering renames it).
@@ -669,6 +657,24 @@ impl Executor {
             &format!("call to undefined function `{name}` at runtime"),
         );
         RuntimeValue::Unit
+    }
+
+    /// Calls a library function that calls nothing back.
+    pub(super) fn call_library(&mut self, name: &str, args: &[RuntimeValue]) -> RuntimeValue {
+        match flux_std::call_builtin_checked(name, args) {
+            Some(Ok(result)) => result,
+            Some(Err(e)) => {
+                self.raise(e);
+                RuntimeValue::Unit
+            }
+            None => {
+                debug_assert_vm(
+                    false,
+                    &format!("builtin `{name}` returned None (invalid arguments?)"),
+                );
+                RuntimeValue::Unit
+            }
+        }
     }
 
     pub(super) fn call_user(

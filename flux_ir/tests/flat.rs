@@ -2,7 +2,7 @@
 //! code the interpreter could not run safely.
 
 use flux_diagnostics::{DiagnosticBag, SourceId};
-use flux_ir::flat::{compile, verify, Cmp, FlatFn, FlatProgram, Op};
+use flux_ir::flat::{compile, verify, Cmp, FlatFn, FlatProgram, Op, Place, Step};
 
 fn flat(src: &str) -> FlatProgram {
     let mut diags = DiagnosticBag::new();
@@ -69,6 +69,8 @@ fn verify_refuses_what_would_leave_a_frame_or_a_table() {
             locs: vec![None; code.len()],
             code,
             release: vec![0],
+            names: Vec::new(),
+            places: vec![Place(vec![Step::Index, Step::Index])],
         };
         verify(&f, &program)
     };
@@ -95,6 +97,37 @@ fn verify_refuses_what_would_leave_a_frame_or_a_table() {
         vec![Op::Struct { d: 0, a: 0, s: 999 }, ret],
         vec![Op::ForStart { a: 1 }, ret],
         vec![Op::SetIndex { a: 0, i: 0, v: 1 }, ret],
+        vec![Op::Variant { d: 0, e: 9 }, ret],
+        vec![Op::PayloadField { d: 0, a: 0, f: 9 }, ret],
+        vec![Op::Unwrap { a: 0, t: 7 }, ret],
+        vec![
+            Op::SetPlace {
+                p: 1,
+                a: 0,
+                i: 1,
+                v: 1,
+            },
+            ret,
+        ],
+        // The place takes two indices: one is past the frame, or is `a`.
+        vec![
+            Op::SetPlace {
+                p: 0,
+                a: 0,
+                i: 1,
+                v: 1,
+            },
+            ret,
+        ],
+        vec![
+            Op::SetPlace {
+                p: 0,
+                a: 1,
+                i: 0,
+                v: 1,
+            },
+            ret,
+        ],
     ];
     for code in bad {
         let shown = format!("{code:?}");

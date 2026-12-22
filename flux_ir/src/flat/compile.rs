@@ -7,7 +7,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::{Arith, Bits, Cmp, FlatFn, FlatProgram, Op, Reg, Shape};
+use flux_value::{intern_name, Name};
+
+use super::moves::move_last_uses;
+use super::{Arith, Bits, Cmp, FlatFn, FlatProgram, Op, Place, Reg, Shape, Step, Wrap};
 use crate::{CompiledFunction, CompiledProgram, Inst, IrStmt, IrValue, PlaceOp, PlaceStep};
 use crate::{SourceLoc, StmtBlock};
 
@@ -38,8 +41,17 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
         out.fns.push(compiled.ok());
     }
     out.consts = tables.consts;
-    out.names = tables.names;
     out.shapes = tables.shapes;
+    out.variants = tables.variants;
+    // An instance ends when its last holder goes, and a program can tell
+    // when: with components, a value stays in its variable to the end.
+    if program.templates.is_empty() {
+        let mut fns = std::mem::take(&mut out.fns);
+        for f in fns.iter_mut().flatten() {
+            move_last_uses(f, &out);
+        }
+        out.fns = fns;
+    }
     out
 }
 
@@ -48,9 +60,9 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
 struct Tables {
     consts: Vec<IrValue>,
     const_ids: HashMap<ConstKey, u16>,
-    names: Vec<String>,
-    name_ids: HashMap<String, u16>,
     shapes: Vec<Shape>,
+    variants: Vec<(Name, Name)>,
+    variant_ids: HashMap<(Name, Name), u16>,
 }
 
 /// A constant's identity: floats by their bits, so `-0.0` is not `0.0`.
@@ -81,13 +93,14 @@ impl Tables {
         Ok(k)
     }
 
-    fn name(&mut self, name: &str) -> Result<u16> {
-        if let Some(&id) = self.name_ids.get(name) {
+    fn variant(&mut self, type_name: &str, variant: &str) -> Result<u16> {
+        let key = (intern_name(type_name), intern_name(variant));
+        if let Some(&id) = self.variant_ids.get(&key) {
             return Ok(id);
         }
-        let id = u16::try_from(self.names.len()).map_err(|_| Unsupported)?;
-        self.names.push(name.to_string());
-        self.name_ids.insert(name.to_string(), id);
+        let id = u16::try_from(self.variants.len()).map_err(|_| Unsupported)?;
+        self.variants.push(key.clone());
+        self.variant_ids.insert(key, id);
         Ok(id)
     }
 
@@ -131,6 +144,8 @@ fn compile_fn(
             shared,
             stack: Vec::new(),
             code: Vec::new(),
+            names: Vec::new(),
+            places: Vec::new(),
             locs: Vec::new(),
             loc: None,
             label: 0,
@@ -151,6 +166,8 @@ fn compile_fn(
                 locals,
                 regs: cx.regs,
                 code: cx.code,
+                names: cx.names,
+                places: cx.places,
                 locs: cx.locs,
                 release: cx.shared.into_iter().collect(),
             });
@@ -225,6 +242,8 @@ struct Compiler<'a> {
     shared: BTreeSet<Reg>,
     stack: Vec<Operand>,
     code: Vec<Op>,
+    names: Vec<Name>,
+    places: Vec<Place>,
     locs: Vec<Option<SourceLoc>>,
     loc: Option<SourceLoc>,
     /// Something jumps here: instructions before it must stay as they are.
@@ -240,6 +259,24 @@ impl Compiler<'_> {
         self.code.push(op);
         self.locs.push(self.loc);
         self.code.len() - 1
+    }
+
+    fn name(&mut self, name: &str) -> Result<u16> {
+        let at = self.names.iter().position(|n| **n == *name);
+        let at = at.unwrap_or_else(|| {
+            self.names.push(intern_name(name));
+            self.names.len() - 1
+        });
+        u16::try_from(at).map_err(|_| Unsupported)
+    }
+
+    fn place(&mut self, place: Place) -> Result<u8> {
+        let at = self.places.iter().position(|p| *p == place);
+        let at = at.unwrap_or_else(|| {
+            self.places.push(place);
+            self.places.len() - 1
+        });
+        u8::try_from(at).map_err(|_| Unsupported)
     }
 
     /// The temporary the next operand pushed will own.
@@ -322,7 +359,17 @@ impl Compiler<'_> {
         };
         match op {
             // Overwriting `d` is also what releases a container in `a`.
-            Op::Index { a, .. } | Op::Field { a, .. } | Op::Len { a, .. } if *a == from => false,
+            Op::Index { a, .. }
+            | Op::IndexField { a, .. }
+            | Op::Field { a, .. }
+            | Op::Payload { a, .. }
+            | Op::PayloadField { a, .. }
+            | Op::IsVariant { a, .. }
+            | Op::Len { a, .. }
+                if *a == from =>
+            {
+                false
+            }
             Op::Copy { d, .. }
             | Op::Take { d, .. }
             | Op::Small { d, .. }
@@ -347,7 +394,15 @@ impl Compiler<'_> {
             | Op::Sqrt { d, .. }
             | Op::Struct { d, .. }
             | Op::Field { d, .. }
+            | Op::IndexField { d, .. }
+            | Op::Variant { d, .. }
+            | Op::Enum { d, .. }
+            | Op::Wrap { d, .. }
+            | Op::IsVariant { d, .. }
+            | Op::Payload { d, .. }
+            | Op::PayloadField { d, .. }
             | Op::Call { d, .. }
+            | Op::Library { d, .. }
             | Op::CallNamed { d, .. }
                 if *d == from =>
             {
@@ -516,8 +571,24 @@ impl Compiler<'_> {
 
     /// Jumps taken when the condition `code` is `when`; otherwise falls through.
     fn jump(&mut self, code: &[Inst], when: bool) -> Result<Vec<usize>> {
+        // A match's last arm, `while true`.
+        if let [Inst::Const(IrValue::Bool(value))] = code {
+            return Ok(if *value == when {
+                vec![self.emit(Op::Jump { t: 0 })]
+            } else {
+                Vec::new()
+            });
+        }
         if let Some((last, left)) = code.split_last() {
             match last {
+                Inst::VariantTagEq(variant) | Inst::EnumTagEq(variant) => {
+                    self.run(left)?;
+                    let o = self.pop()?;
+                    let at = self.next()?;
+                    let a = self.reg(o, at);
+                    let n = self.name(variant)?;
+                    return Ok(vec![self.emit(Op::JumpVariant { when, a, n, t: 0 })]);
+                }
                 Inst::Not => return self.jump(left, !when),
                 Inst::ShortAnd(right) | Inst::ShortOr(right) => {
                     self.settle_for(right);
@@ -722,7 +793,22 @@ impl Compiler<'_> {
                 self.binary(false, |d, a, i| Op::Index { d, a, i })?;
             }
             Inst::FieldGet(field) => {
-                let f = self.tables.name(field)?;
+                let f = self.name(field)?;
+                if let (Some(&Operand::Temp { reg, .. }), true, Ok(f)) = (
+                    self.stack.last(),
+                    self.code.len() > self.label,
+                    u8::try_from(f),
+                ) {
+                    if let Some(last) = self.code.last_mut() {
+                        if let Op::Index { d, a, i } = *last {
+                            // `a` itself may be the temporary it overwrites.
+                            if d == reg {
+                                *last = Op::IndexField { f, d, a, i };
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 self.unary(false, |d, a| Op::Field { d, a, f })?;
             }
             Inst::MakeArray(n) => {
@@ -732,19 +818,67 @@ impl Compiler<'_> {
                 self.emit(Op::Array { d, a, n });
             }
             Inst::MakeUserStruct { type_name, fields } => {
+                let mut sorted = Vec::with_capacity(fields.len());
+                for (at, field) in fields.iter().enumerate() {
+                    let at = u16::try_from(at).map_err(|_| Unsupported)?;
+                    sorted.push((intern_name(field), at));
+                }
+                sorted.sort();
+                if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
+                    return Err(Unsupported);
+                }
                 let s = self.tables.shape(Shape {
-                    type_name: type_name.clone(),
-                    fields: fields.clone(),
+                    type_name: intern_name(type_name),
+                    fields: sorted,
                 })?;
                 let a = self.gather(fields.len())?;
                 let d = self.push_temp(false)?;
                 self.emit(Op::Struct { d, a, s });
             }
+            Inst::MakeUserEnum {
+                type_name,
+                variant,
+                has_payload,
+            } => {
+                let e = self.tables.variant(type_name, variant)?;
+                if *has_payload {
+                    let a = self.gather(1)?;
+                    let d = self.push_temp(false)?;
+                    self.emit(Op::Enum { d, a, e });
+                } else {
+                    let d = self.push_temp(false)?;
+                    self.emit(Op::Variant { d, e });
+                }
+            }
+            Inst::VariantTagEq(variant) | Inst::EnumTagEq(variant) => {
+                let n = self.name(variant)?;
+                self.unary(true, |d, a| Op::IsVariant { d, a, n })?;
+            }
+            Inst::VariantPayloadGet { field: None } => {
+                self.unary(false, |d, a| Op::Payload { d, a })?;
+            }
+            Inst::VariantPayloadGet { field: Some(field) } => {
+                let f = self.name(field)?;
+                self.unary(false, |d, a| Op::PayloadField { d, a, f })?;
+            }
+            Inst::Try => {
+                let a = self.gather(1)?;
+                let go_on = self.emit(Op::Unwrap { a, t: 0 });
+                let bound = self.bound.clone();
+                // `Err(e)` or `None` is the function's result.
+                self.ret(Operand::Temp {
+                    reg: a,
+                    plain: false,
+                })?;
+                self.bound = bound;
+                self.patch(&[go_on])?;
+                self.push_temp(false)?;
+            }
             Inst::Cast { ty } => match ty.as_str() {
                 "Int" | "Int64" => self.unary(true, |d, a| Op::ToInt { d, a })?,
                 "Float" | "Float64" => self.unary(true, |d, a| Op::ToFloat { d, a })?,
                 _ => {
-                    let ty = self.tables.name(ty)?;
+                    let ty = self.name(ty)?;
                     self.unary(false, |d, a| Op::Cast { d, a, ty })?;
                 }
             },
@@ -770,7 +904,18 @@ impl Compiler<'_> {
             return Ok(());
         }
         match (name, argc) {
-            (crate::WITH_FIELDS, _) => return Err(Unsupported),
+            (crate::WITH_FIELDS, _) => return self.with_fields(argc),
+            ("Some" | "Ok" | "Err", 1) => {
+                let w = match name {
+                    "Some" => Wrap::Some,
+                    "Ok" => Wrap::Ok,
+                    _ => Wrap::Err,
+                };
+                let a = self.gather(1)?;
+                let d = self.push_temp(false)?;
+                self.emit(Op::Wrap { w, d, a });
+                return Ok(());
+            }
             ("len", 1) => return self.unary(true, |d, a| Op::Len { d, a }),
             ("sqrt", 1) => return self.unary(true, |d, a| Op::Sqrt { d, a }),
             ("push", 2) => {
@@ -795,16 +940,63 @@ impl Compiler<'_> {
             }
             _ => {}
         }
-        let name = self.tables.name(name)?;
-        let argc8 = u8::try_from(argc).map_err(|_| Unsupported)?;
+        // What the executor's lookup would find last.
+        let library = flux_std::is_builtin_fn(name)
+            && !flux_std::is_hof(name)
+            && !flux_std::is_timer_fn(name)
+            && !name.starts_with(crate::EXTERN_PREFIX);
+        let name = self.name(name)?;
+        let n = u8::try_from(argc).map_err(|_| Unsupported)?;
         let a = self.gather(argc)?;
         let d = self.push_temp(false)?;
-        self.emit(Op::CallNamed {
-            argc: argc8,
-            d,
-            a,
-            name,
+        self.emit(if library {
+            Op::Library {
+                argc: n,
+                d,
+                a,
+                name,
+            }
+        } else {
+            Op::CallNamed {
+                argc: n,
+                d,
+                a,
+                name,
+            }
         });
+        Ok(())
+    }
+
+    /// `base with { x: v }`: the arguments are `base`, `"x"`, `v`, ….
+    fn with_fields(&mut self, argc: usize) -> Result {
+        let from = self.stack.len().checked_sub(argc).ok_or(Unsupported)?;
+        let at = self.locals + self.hidden + from as u16;
+        self.next()?;
+        let args = self.stack[from..].to_vec();
+        let Some((base, fields)) = args.split_first() else {
+            return Err(Unsupported);
+        };
+        // Constants among the values are put in place first, then the base,
+        // all before the first field changes.
+        let mut values = Vec::new();
+        for (j, pair) in fields.chunks(2).enumerate() {
+            let [Operand::Const { k, .. }, value] = pair else {
+                return Err(Unsupported);
+            };
+            let Some(IrValue::String(field)) = self.tables.consts.get(usize::from(*k)) else {
+                return Err(Unsupported);
+            };
+            let field = field.clone();
+            let v = self.reg(*value, at + 2 + 2 * j as u16);
+            values.push((self.name(&field)?, v));
+        }
+        self.put(*base, at);
+        for (field, v) in values {
+            let p = self.place(Place(vec![Step::Field(field)]))?;
+            self.emit(Op::SetPlace { p, a: at, i: at, v });
+        }
+        self.stack.truncate(from);
+        self.push_temp(false)?;
         Ok(())
     }
 
@@ -1055,6 +1247,111 @@ impl Compiler<'_> {
         self.write_local(slot, value)
     }
 
+    /// `p.x = v`, `grid[i][j] = v`, `xs[i].n += v`: a place of several steps.
+    fn assign_part(
+        &mut self,
+        slot: u32,
+        path: &[PlaceStep],
+        op: Option<PlaceOp>,
+        expr: &[Inst],
+    ) -> Result {
+        let a = self.read_local(slot)?;
+        let height = self.stack.len();
+        // The indices in order, each evaluated once, in registers side by
+        // side; one alone can stay in its variable.
+        let alone = path.iter().filter_map(PlaceStep::code).count() == 1;
+        let mut steps = Vec::with_capacity(path.len());
+        for step in path {
+            match step {
+                PlaceStep::Field(name) => steps.push(Step::Field(self.name(name)?)),
+                PlaceStep::Index(code) => {
+                    steps.push(Step::Index);
+                    let index = self.expr(code)?;
+                    let keep = alone && matches!(index, Operand::Local(_));
+                    if keep {
+                        self.stack.push(index);
+                    } else {
+                        let at = self.next()?;
+                        self.put(index, at);
+                        let plain = self.is_plain(index);
+                        self.stack.push(Operand::Temp { reg: at, plain });
+                    }
+                }
+            }
+        }
+        if let Some(op) = op {
+            // The old part is read before the value is computed.
+            let keys = self.stack[height..].to_vec();
+            self.read_part(a, &steps, &keys)?;
+            let value = self.expr(expr)?;
+            self.stack.push(value);
+            self.arith(place_op(op))?;
+        } else {
+            let value = self.expr(expr)?;
+            self.stack.push(value);
+        }
+        let v = self.pop()?;
+        let at = self.next()?;
+        let v = self.reg(v, at);
+        // A write inside the value may have settled the index elsewhere.
+        let i = match self.stack.get(height) {
+            Some(Operand::Local(r) | Operand::Temp { reg: r, .. }) => *r,
+            _ => v,
+        };
+        self.stack.truncate(height);
+        self.before_write(a)?;
+        self.shared.insert(a);
+        let p = self.place(Place(steps))?;
+        self.emit(Op::SetPlace { p, a, i, v });
+        Ok(())
+    }
+
+    /// Pushes the part of local `a` that `steps` reach, leaving the keys.
+    fn read_part(&mut self, a: Reg, steps: &[Step], keys: &[Operand]) -> Result {
+        let d = self.push_temp(false)?;
+        let mut from = a;
+        let mut keys = keys.iter();
+        let mut at = 0;
+        while at < steps.len() {
+            match steps[at] {
+                Step::Field(f) => {
+                    self.emit(Op::Field { d, a: from, f });
+                }
+                Step::Index => {
+                    let (mut i, plain) = match keys.next() {
+                        Some(Operand::Local(r)) => (*r, true),
+                        Some(Operand::Temp { reg, plain }) => (*reg, *plain),
+                        _ => return Err(Unsupported),
+                    };
+                    // Reading releases a temporary map key; the write needs
+                    // it once more.
+                    if !plain {
+                        self.touch(d + 1);
+                        self.emit(Op::Copy { d: d + 1, a: i });
+                        i = d + 1;
+                    }
+                    match steps.get(at + 1) {
+                        Some(Step::Field(f)) if u8::try_from(*f).is_ok() => {
+                            at += 1;
+                            self.emit(Op::IndexField {
+                                f: *f as u8,
+                                d,
+                                a: from,
+                                i,
+                            });
+                        }
+                        _ => {
+                            self.emit(Op::Index { d, a: from, i });
+                        }
+                    }
+                }
+            }
+            from = d;
+            at += 1;
+        }
+        Ok(())
+    }
+
     fn assign_place(
         &mut self,
         slot: u32,
@@ -1063,7 +1360,7 @@ impl Compiler<'_> {
         expr: &[Inst],
     ) -> Result {
         let [PlaceStep::Index(index)] = path else {
-            return Err(Unsupported);
+            return self.assign_part(slot, path, op, expr);
         };
         let a = self.read_local(slot)?;
         let index = self.expr(index)?;
@@ -1095,13 +1392,7 @@ impl Compiler<'_> {
             }
             let value = self.expr(expr)?;
             self.stack.push(value);
-            self.arith(match op {
-                PlaceOp::Add => Arith::Add,
-                PlaceOp::Sub => Arith::Sub,
-                PlaceOp::Mul => Arith::Mul,
-                PlaceOp::Div => Arith::Div,
-                PlaceOp::Rem => Arith::Rem,
-            })?;
+            self.arith(place_op(op))?;
         } else {
             let value = self.expr(expr)?;
             self.stack.push(value);
@@ -1115,6 +1406,16 @@ impl Compiler<'_> {
         self.shared.insert(a);
         self.emit(Op::SetIndex { a, i, v });
         Ok(())
+    }
+}
+
+fn place_op(op: PlaceOp) -> Arith {
+    match op {
+        PlaceOp::Add => Arith::Add,
+        PlaceOp::Sub => Arith::Sub,
+        PlaceOp::Mul => Arith::Mul,
+        PlaceOp::Div => Arith::Div,
+        PlaceOp::Rem => Arith::Rem,
     }
 }
 

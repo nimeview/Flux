@@ -196,6 +196,29 @@ pub struct ClosureValue {
 /// pointer, not the text.
 pub type Name = std::sync::Arc<str>;
 
+/// The one shared copy of `name`, so that equal names are usually the same
+/// pointer. Names in a program are few; they are never freed.
+pub fn intern_name(name: &str) -> Name {
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Name>>> =
+        std::sync::OnceLock::new();
+    let mut names = NAMES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(shared) = names.get(name) {
+        return shared.clone();
+    }
+    let shared = Name::from(name);
+    names.insert(shared.clone());
+    shared
+}
+
+/// Whether two names are equal; fast when both are interned and equal.
+#[inline]
+pub fn same_name(a: &Name, b: &Name) -> bool {
+    std::sync::Arc::ptr_eq(a, b) || a == b
+}
+
 #[derive(Debug, Clone)]
 pub struct StructValue {
     pub type_name: Name,
@@ -235,6 +258,32 @@ impl Fields {
             }
         }
         Self(fields)
+    }
+
+    /// The fields of `pairs`, which are in the order of their names, each once.
+    pub fn from_sorted(pairs: impl IntoIterator<Item = (Name, Value)>) -> Self {
+        let fields = Self(pairs.into_iter().collect());
+        debug_assert!(fields.0.windows(2).all(|w| w[0].0 < w[1].0));
+        fields
+    }
+
+    #[inline]
+    fn position_of(&self, name: &Name) -> Option<usize> {
+        self.0
+            .iter()
+            .position(|(n, _)| std::sync::Arc::ptr_eq(n, name))
+            .or_else(|| self.position(name).ok())
+    }
+
+    /// Like [`Self::get`], and faster when names are interned.
+    #[inline]
+    pub fn named(&self, name: &Name) -> Option<&Value> {
+        self.position_of(name).map(|i| &self.0[i].1)
+    }
+
+    #[inline]
+    pub fn named_mut(&mut self, name: &Name) -> Option<&mut Value> {
+        self.position_of(name).map(|i| &mut self.0[i].1)
     }
 
     fn position(&self, name: &str) -> Result<usize, usize> {
@@ -315,7 +364,7 @@ impl FromIterator<(Name, Value)> for Fields {
 /// `"0"`, `"1"`, …: a tuple's field names, shared.
 pub fn index_name(i: usize) -> Name {
     static NAMES: std::sync::OnceLock<Vec<Name>> = std::sync::OnceLock::new();
-    let names = NAMES.get_or_init(|| (0..32).map(|i| Name::from(i.to_string())).collect());
+    let names = NAMES.get_or_init(|| (0..32).map(|i| intern_name(&i.to_string())).collect());
     names
         .get(i)
         .cloned()
@@ -325,7 +374,8 @@ pub fn index_name(i: usize) -> Name {
 /// The type name all tuples share.
 pub fn tuple_type_name() -> Name {
     static NAME: std::sync::OnceLock<Name> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| Name::from(display::TUPLE_TYPE)).clone()
+    NAME.get_or_init(|| intern_name(display::TUPLE_TYPE))
+        .clone()
 }
 
 /// Runs `f`, which recurses into a struct or enum's parts, on a stack that

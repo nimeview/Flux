@@ -13,14 +13,14 @@
 //! every register, jump, constant, name, and function is in range.
 
 mod compile;
+mod moves;
 mod verify;
 
 pub use compile::compile;
 pub use verify::verify;
 
-use std::sync::Arc;
-
 use crate::{IrValue, SourceLoc};
+use flux_value::Name;
 
 /// A register of the running frame.
 pub type Reg = u16;
@@ -238,6 +238,69 @@ pub enum Op {
         a: Reg,
         f: u16,
     },
+    /// `a[i].f`, without holding the struct between the two.
+    IndexField {
+        f: u8,
+        d: Reg,
+        a: Reg,
+        i: Reg,
+    },
+    /// Replaces the part `places[p]` of local `a`, whose indices are in the
+    /// registers from `i` on, with `v`.
+    SetPlace {
+        p: u8,
+        a: Reg,
+        i: Reg,
+        v: Reg,
+    },
+
+    /// Variant `variants[e]`, which carries nothing.
+    Variant {
+        d: Reg,
+        e: u16,
+    },
+    /// Variant `variants[e]` with the payload `a`.
+    Enum {
+        d: Reg,
+        a: Reg,
+        e: u16,
+    },
+    /// `Some(a)`, `Ok(a)`, or `Err(a)`.
+    Wrap {
+        w: Wrap,
+        d: Reg,
+        a: Reg,
+    },
+    /// Whether `a` is the variant called `names[n]`.
+    IsVariant {
+        d: Reg,
+        a: Reg,
+        n: u16,
+    },
+    /// Jumps when whether `a` is the variant `names[n]` is `when`.
+    JumpVariant {
+        when: bool,
+        a: Reg,
+        n: u16,
+        t: u16,
+    },
+    /// What the variant in `a` carries.
+    Payload {
+        d: Reg,
+        a: Reg,
+    },
+    /// Field `names[f]` of what the variant in `a` carries.
+    PayloadField {
+        d: Reg,
+        a: Reg,
+        f: u16,
+    },
+    /// Replaces `Ok(v)` or `Some(v)` in `a` by `v` and jumps; `Err` and
+    /// `None` stay, and the next instruction runs.
+    Unwrap {
+        a: Reg,
+        t: u16,
+    },
 
     /// Makes `a` an array only this loop holds, and `a + 1` the position 0.
     ForStart {
@@ -257,7 +320,14 @@ pub enum Op {
         a: Reg,
         f: u16,
     },
-    /// Calls what is not a user function, by name.
+    /// Calls a library function that calls nothing back.
+    Library {
+        argc: u8,
+        d: Reg,
+        a: Reg,
+        name: u16,
+    },
+    /// Calls what is neither, by name.
     CallNamed {
         argc: u8,
         d: Reg,
@@ -269,11 +339,40 @@ pub enum Op {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Wrap {
+    Some,
+    Ok,
+    Err,
+}
+
 /// A struct's type and field names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
-    pub type_name: Arc<str>,
-    pub fields: Vec<Arc<str>>,
+    pub type_name: Name,
+    /// By name, each with its value's place among those the code computes.
+    pub fields: Vec<(Name, u16)>,
+}
+
+/// One step into a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The next of the place's indices.
+    Index,
+    /// Field `names[_]`.
+    Field(u16),
+}
+
+/// A part of a value that is assigned: `[i].x`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place(pub Vec<Step>);
+
+impl Place {
+    /// How many indices it takes.
+    pub fn keys(&self) -> usize {
+        self.0.iter().filter(|s| **s == Step::Index).count()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +383,8 @@ pub struct FlatFn {
     pub locals: u16,
     pub regs: u16,
     pub code: Vec<Op>,
+    pub names: Vec<Name>,
+    pub places: Vec<Place>,
     /// Per instruction: the statement it belongs to.
     pub locs: Vec<Option<SourceLoc>>,
     /// Locals that may hold more than a number or Boolean when it returns.
@@ -297,8 +398,9 @@ pub struct FlatProgram {
     /// Per function: how many parameters it takes.
     pub params: Vec<u16>,
     pub consts: Vec<IrValue>,
-    pub names: Vec<String>,
     pub shapes: Vec<Shape>,
+    /// Type and variant names.
+    pub variants: Vec<(Name, Name)>,
 }
 
 impl Op {
@@ -311,6 +413,8 @@ impl Op {
             | Op::JumpNot { t, .. }
             | Op::JumpCmpSmall { t, .. }
             | Op::JumpNotSmall { t, .. }
+            | Op::JumpVariant { t, .. }
+            | Op::Unwrap { t, .. }
             | Op::ForNext { t, .. } => Some(t),
             _ => None,
         }
@@ -324,6 +428,8 @@ impl Op {
             | Op::JumpNot { t, .. }
             | Op::JumpCmpSmall { t, .. }
             | Op::JumpNotSmall { t, .. }
+            | Op::JumpVariant { t, .. }
+            | Op::Unwrap { t, .. }
             | Op::ForNext { t, .. } => Some(t),
             _ => None,
         }

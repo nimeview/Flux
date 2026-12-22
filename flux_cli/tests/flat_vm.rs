@@ -207,6 +207,87 @@ act fn top() -> [Int] {\n    log = push(log, 0)\n    log\n}\n";
     assert_eq!(run(true), ("[7, 1, 1, 0]".to_string(), 2));
 }
 
+const SHAPES: &str = "struct Q { x: Int, tags: [String] }\nstruct P { n: Int, q: Q }\n\
+enum E { A(Int), Pair { b: P, a: Int }, B }\n\
+fn p(n: Int) -> P { P { q: Q { tags: [\"t\"], x: n * 2 }, n: n } }\n";
+
+#[test]
+fn matches_bind_and_guard() {
+    let src = format!(
+        "{SHAPES}fn f(e: E) -> Int {{\n    match e {{\n        A(v) if v > 3 => v,\n        A(_) => 0,\n        Pair {{ a, b }} => {{\n            let c = a\n            c + b.q.x\n        }},\n        B => 1\n    }}\n}}\n\
+fn lit(n: Int) -> String {{\n    match n {{ 1 => \"one\", 2 => \"two\", k if k < 0 => \"neg\", _ => \"many\" }}\n}}\n\
+fn res(r: Result[Int, String]) -> String {{\n    match r {{ Ok(v) => \"ok\", Err(e) => e }}\n}}\n\
+fn top() -> ([Int], [String], Bool) {{\n    let e = Pair {{ a: 5, b: p(4) }}\n    let out = ([f(A(9)), f(A(2)), f(e), f(B), f(e)], [lit(1), lit(2), lit(0 - 4), lit(7), res(Ok(1)), res(Err(\"bad\"))], B == B)\n    out\n}}\n"
+    );
+    assert_eq!(
+        agree(&src, 5),
+        "([9, 0, 13, 1, 13], [\"one\", \"two\", \"neg\", \"many\", \"ok\", \"bad\"], true)"
+    );
+}
+
+#[test]
+fn a_question_mark_leaves_the_function() {
+    let src = "fn half(n: Int) -> Option[Int] { if n % 2 == 0 { Some(n / 2) } else { None } }\n\
+fn quarter(n: Int) -> Option[Int] {\n    let h = half(n)?\n    Some(1 + half(h)?)\n}\n\
+fn check(n: Int) -> Result[Int, String] { if n > 0 { Ok(n) } else { Err(\"low\") } }\n\
+fn sum(xs: [Int]) -> Result[Int, String] {\n    let mut total = 0\n    for x in xs {\n        total = total * 10 + check(x)?\n    }\n    Ok(total)\n}\n\
+fn top() -> ([Option[Int]], [Result[Int, String]]) {\n    let out = ([quarter(8), quarter(6), quarter(3)], [sum([1, 2, 3]), sum([1, 0, 3])])\n    out\n}\n";
+    assert_eq!(
+        agree(src, 5),
+        "([Some(3), None, None], [Ok(123), Err(\"low\")])"
+    );
+}
+
+#[test]
+fn parts_of_parts_are_assigned_in_one_value_only() {
+    let src = format!(
+        "{SHAPES}fn bump(mut ps: [P], k: Int) {{\n    ps[k].q.x += 1\n    ps[k].q.tags[0] += \"!\"\n}}\n\
+fn top() -> ([P], [P], P, P, [[Int]], Map[String, P]) {{\n    let mut ps = [p(1), p(2)]\n    let old = ps\n    bump(mut ps, 1)\n    bump(mut ps, 1)\n    let mut one = ps[1]\n    let was = one\n    one.n = one.n * 7\n    one.q = Q {{ x: one.n, tags: [] }}\n    \
+let mut grid = [[1, 2], [3, 4]]\n    let mut i = 0\n    grid[i][i + 1] += (if i == 0 {{\n        i = 1\n        grid[0][1] = 50\n        i\n    }} else {{\n        0\n    }})\n    grid[i][i] = i\n    \
+let mut m: Map[String, P] = Map::new()\n    m[\"a\"] = one\n    m[\"a\" + \"\"].q.x -= 3\n    m[\"b\"] = m[\"a\"] with {{ n: 0 }}\n    let out = (ps, old, one, was, grid, m)\n    out\n}}\n"
+    );
+    let shown = agree(&src, 3);
+    assert!(shown.contains("[[1, 3], [3, 1]]"), "{shown}");
+    assert!(shown.contains("t!!"), "{shown}");
+}
+
+#[test]
+fn a_bad_place_is_reported_and_changes_nothing() {
+    for (place, message) in [
+        ("ps[n].q.x = 1", "index out of bounds"),
+        ("ps[n].q.x += 1", "index out of bounds"),
+        ("ps[0].q.tags[n] = \"\"", "index out of bounds"),
+        ("ps[0].q.x += 9223372036854775807", "integer overflow"),
+        ("m[\"z\"].n = 1", "key not found"),
+        ("m[\"z\"].n += 1", "key not found"),
+        ("ps[0].n = ps[n].n", "index out of bounds"),
+    ] {
+        let src = format!(
+            "{SHAPES}fn f(n: Int) -> Int {{\n    let mut ps = [p(1)]\n    let mut m: Map[String, P] = Map::new()\n    m[\"a\"] = ps[0]\n    {place}\n    len(ps) + len(m)\n}}\nfn top() -> Int {{ f(3) }}\n"
+        );
+        let error = agree(&src, 3);
+        assert!(error.contains(message), "{place}: {error}");
+        assert!(error.contains("at f (t.fl:"), "{place}: {error}");
+    }
+}
+
+#[test]
+fn with_takes_its_values_before_it_changes_anything() {
+    let src = format!(
+        "{SHAPES}fn top() -> (P, P, P) {{\n    let mut a = p(3)\n    let b = a with {{ n: a.q.x, q: a.q with {{ x: a.n }} }}\n    let c = a with {{ n: (if a.n == 3 {{\n        a = p(8)\n        a.n\n    }} else {{\n        0\n    }}) }}\n    let out = (a, b, c)\n    out\n}}\n"
+    );
+    agree(&src, 2);
+}
+
+#[test]
+fn strings_grow_without_changing_their_copies() {
+    let src = "fn top() -> (String, String, String, [String]) {\n    let mut s = \"a\"\n    let t = s\n    let mut parts = [s]\n    for c in [\"b\", \"c\"] {\n        s = s + c\n        s += s\n        parts = push(parts, s + t + c)\n    }\n    let u = t + s + t\n    let out = (s, t, u, parts)\n    out\n}\n";
+    assert_eq!(
+        agree(src, 1),
+        "(\"ababcababc\", \"a\", \"aababcababca\", [\"a\", \"ababab\", \"ababcababcac\"])"
+    );
+}
+
 struct Gen(u64);
 
 impl Gen {
@@ -236,7 +317,7 @@ impl Gen {
             };
         }
         let d = depth - 1;
-        match self.pick(12) {
+        match self.pick(18) {
             0..=3 => {
                 let op = self.of(&["+", "-", "*", "/", "%", "&", "|", "^"]);
                 format!("({} {op} {})", self.int(d), self.int(d))
@@ -263,7 +344,27 @@ impl Gen {
             8 => format!("h({})", self.int(d)),
             9 => format!("(({} as Float) / 3.0) as Int", self.of(&["x", "a", "i"])),
             10 => format!("len(push(xs, {}))", self.int(d)),
+            11 => self.of(&["p.n", "p.q.x", "p.q.t[1]"]).into(),
+            12 => format!("ps[{}].{}", self.index(d), self.of(&["n", "q.x", "q.t[0]"])),
+            13 => format!(
+                "(match {} {{ A(v) if v > {} => v, A(_) => {}, C {{ m, r }} => m + r.x, B => {} }})",
+                self.variant(d),
+                self.int(0),
+                self.int(d),
+                self.int(d)
+            ),
+            14 => format!("(match k({}) {{ Some(v) => v, None => {} }})", self.int(d), self.int(d)),
+            15 => format!("(p with {{ n: {} }}).n", self.int(d)),
             _ => self.int(0),
+        }
+    }
+
+    fn variant(&mut self, d: u32) -> String {
+        match self.pick(4) {
+            0 => format!("A({})", self.int(d)),
+            1 => format!("C {{ r: p.q, m: {} }}", self.int(d)),
+            2 => "B".into(),
+            _ => "e".into(),
         }
     }
 
@@ -295,7 +396,7 @@ impl Gen {
     }
 
     fn stmt(&mut self, depth: u32, in_loop: bool) -> String {
-        match self.pick(13) {
+        match self.pick(19) {
             0..=2 => format!("{} = {}", self.of(&["x", "y"]), self.int(2)),
             3 => format!("xs[{}] = {}", self.index(1), self.int(2)),
             4 => format!(
@@ -313,7 +414,11 @@ impl Gen {
                 self.cond(1),
                 self.of(&["break", "continue"])
             ),
-            9 => format!("if {} {{ return ({}, xs, ys) }}", self.cond(1), self.int(1)),
+            9 => format!(
+                "if {} {{ return ({}, xs, ys, p, ps) }}",
+                self.cond(1),
+                self.int(1)
+            ),
             10 | 11 if depth > 0 => {
                 let v = format!("w{depth}");
                 format!(
@@ -322,6 +427,29 @@ impl Gen {
                     self.stmts(depth - 1, true)
                 )
             }
+            12 => format!(
+                "{} {} {}",
+                self.of(&["p.n", "p.q.x", "p.q.t[0]"]),
+                self.of(&["=", "+=", "-="]),
+                self.int(1)
+            ),
+            13 | 14 => format!(
+                "ps[{}].{} {} {}",
+                self.index(1),
+                self.of(&["n", "q.x", "q.t[1]"]),
+                self.of(&["=", "+=", "*="]),
+                self.int(1)
+            ),
+            15 => self
+                .of(&[
+                    "p = ps[1]",
+                    "ps[0] = p",
+                    "ps = [p, p, p]",
+                    "p.q = ps[0].q",
+                    "bump(mut ps, i)",
+                ])
+                .into(),
+            16 => format!("e = {}", self.variant(1)),
             _ if depth > 0 => format!(
                 "if {} {{\n {}}} else {{\n {}}}",
                 self.cond(2),
@@ -335,12 +463,15 @@ impl Gen {
     fn program(&mut self) -> String {
         let (a, b) = (self.pick(7), self.pick(30));
         format!(
-            "enum E {{ A(Int), B }}\n\
+            "struct Q {{ x: Int, t: [Int] }}\nstruct P {{ q: Q, n: Int }}\nenum E {{ A(Int), C {{ r: Q, m: Int }}, B }}\n\
+fn half(n: Int) -> Option[Int] {{ if n % 2 == 0 {{ Some(n / 2) }} else {{ None }} }}\n\
+fn k(n: Int) -> Option[Int] {{ Some(half(n)? + 1) }}\n\
+fn bump(mut ps: [P], i: Int) {{\n ps[i % 3].n += i\n ps[0].q.t[1] = i\n}}\n\
 fn g(a: Int, b: Int) -> Int {{ if a > b {{ a - b }} else {{ b }} }}\n\
-fn h(n: Int) -> Int {{\n    match (if n % 2 == 0 {{ A(n) }} else {{ B }}) {{ A(v) => g(v, 1), B => 3 }}\n}}\n\
-fn f(a: Int, b: Int) -> (Int, [Int], [Int]) {{\n let mut x = a\n let mut y = b\n let mut flag = a > b\n let mut xs = [a, b, 3]\n let mut ys = xs\n let mut i = 0\n\
- while i < 5 {{\n i += 1\n {}}}\n {}let out = (x + y, xs, ys)\n out\n}}\n\
-fn top() -> (Int, [Int], [Int]) {{ f({a}, {b}) }}\n",
+fn h(n: Int) -> Int {{\n    match (if n % 2 == 0 {{ A(n) }} else {{ B }}) {{ A(v) => g(v, 1), C {{ r, m }} => r.x + m, B => 3 }}\n}}\n\
+fn f(a: Int, b: Int) -> (Int, [Int], [Int], P, [P]) {{\n let mut x = a\n let mut y = b\n let mut flag = a > b\n let mut xs = [a, b, 3]\n let mut ys = xs\n let mut p = P {{ n: b, q: Q {{ x: a, t: [1, a] }} }}\n let mut ps = [p, p, p]\n let mut e = A(b)\n let mut i = 0\n\
+ while i < 5 {{\n i += 1\n {}}}\n {}let out = (x + y, xs, ys, p, ps)\n out\n}}\n\
+fn top() -> (Int, [Int], [Int], P, [P]) {{ f({a}, {b}) }}\n",
             self.stmts(2, true),
             self.stmts(2, false)
         )
@@ -361,8 +492,8 @@ fn generated_programs_give_the_same_on_both() {
     let (mut values, mut errors) = (0, 0);
     for seed in first..first + seeds {
         let src = Gen(seed.wrapping_mul(0x9E37_79B9) + 1).program();
-        // `g`, `f`, and `top`.
-        if agree(&src, 3).starts_with("runtime error") {
+        // Every function.
+        if agree(&src, 7).starts_with("runtime error") {
             errors += 1;
         } else {
             values += 1;
