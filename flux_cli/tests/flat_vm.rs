@@ -133,6 +133,15 @@ fn a_loop_goes_over_what_it_was_given() {
 }
 
 #[test]
+fn a_loop_over_a_variable_does_not_see_its_changes() {
+    let src = "struct P { n: Int }\nfn top() -> ([Int], [P], [P]) {\n    let mut ps = [P { n: 1 }, P { n: 2 }]\n    let old = ps\n    let mut seen: [Int] = []\n    for p in ps {\n        ps[1].n += 5\n        ps = push(ps, p)\n        seen = push(seen, p.n)\n    }\n    for p in ps {\n        ps = []\n        seen = push(seen, p.n)\n    }\n    let out = (seen, old, ps)\n    out\n}\n";
+    assert_eq!(
+        agree(src, 1),
+        "([1, 2, 1, 12, 1, 2], [P { n: 1 }, P { n: 2 }], [])"
+    );
+}
+
+#[test]
 fn a_variable_read_before_a_change_in_one_expression_keeps_its_old_value() {
     let src = "fn top() -> (Int, Int, [Int]) {\n    let mut x = 5\n    let y = x + (if x > 0 {\n        x = 100\n        x\n    } else {\n        1\n    }) + x\n\
     let mut xs = [1, 2, 3]\n    let mut i = 0\n    xs[i] += (if i == 0 {\n        i = 2\n        xs[1] = 50\n        i\n    } else {\n        0\n    })\n    let out = (x, y, xs)\n    out\n}\n";
@@ -222,6 +231,29 @@ fn top() -> ([Int], [String], Bool) {{\n    let e = Pair {{ a: 5, b: p(4) }}\n  
     assert_eq!(
         agree(&src, 5),
         "([9, 0, 13, 1, 13], [\"one\", \"two\", \"neg\", \"many\", \"ok\", \"bad\"], true)"
+    );
+}
+
+#[test]
+fn a_pattern_takes_apart_the_struct_a_variant_carries() {
+    // `Dot(Point)` carries a struct, `Box { … }` its own fields.
+    let src = "struct Point { x: Int, y: Int }\nenum S { Dot(Point), Box { y: Int, x: Point }, No }\n\
+fn f(s: S) -> Int {\n    match s {\n        Dot { x, y } => x * 10 + y,\n        Box { x, y } => x.x + x.y + y,\n        No => 0\n    }\n}\n\
+fn top() -> ([Int], [S], Bool) {\n    let q = Point { y: 2, x: 1 }\n    let all = [Dot(q), Box { x: q, y: 7 }, No]\n    let out = ([f(all[0]), f(all[1]), f(all[2])], all, all[1] == Box { y: 7, x: q })\n    out\n}\n";
+    assert_eq!(
+        agree(src, 2),
+        "([12, 10, 0], [S::Dot(Point { x: 1, y: 2 }), S::Box { x: Point { x: 1, y: 2 }, y: 7 }, S::No], true)"
+    );
+}
+
+#[test]
+fn a_field_is_found_wherever_its_struct_keeps_it() {
+    // `m` is first, second, and third: a remembered place must be checked.
+    let src = "struct A { m: Int, z: Int }\nstruct B { a: Int, m: Int }\nstruct C { a: Int, b: Int, m: Int }\n\
+fn top() -> (Int, Int, Int, A, B, C) {\n    let mut a = A { m: 1, z: 9 }\n    let mut b = B { a: 9, m: 2 }\n    let mut c = C { a: 9, b: 9, m: 3 }\n    a.m += 10\n    b.m += 10\n    c.m += 10\n    let out = (a.m, b.m, c.m, a, b, c)\n    out\n}\n";
+    assert_eq!(
+        agree(src, 1),
+        "(11, 12, 13, A { m: 11, z: 9 }, B { a: 9, m: 12 }, C { a: 9, b: 9, m: 13 })"
     );
 }
 

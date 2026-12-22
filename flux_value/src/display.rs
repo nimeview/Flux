@@ -1,5 +1,5 @@
 use crate::ops::float_to_f64;
-use crate::{deep_recursion, int_to_i128, Value};
+use crate::{deep_recursion, int_to_i128, Fields, Payload, Value};
 
 /// Fully renders a value, including nested arrays and struct/enum fields.
 pub fn render(value: &Value) -> String {
@@ -12,7 +12,14 @@ pub fn render(value: &Value) -> String {
 /// every inner level again, quadratic on a long recursive value.
 fn write_value(out: &mut String, value: &Value) {
     match value {
-        Value::Int { width, bits } => out.push_str(&int_to_i128(*width, *bits).to_string()),
+        Value::Int { width, bits } => {
+            let n = int_to_i128(*width, *bits);
+            // 64-bit text is several times cheaper to make than 128-bit.
+            match i64::try_from(n) {
+                Ok(n) => out.push_str(&n.to_string()),
+                Err(_) => out.push_str(&n.to_string()),
+            }
+        }
         Value::Float { width, bits } => out.push_str(&float_text(float_to_f64(*width, *bits))),
         Value::Char(c) => {
             out.push('\'');
@@ -67,44 +74,25 @@ fn write_value(out: &mut String, value: &Value) {
             out.push(')');
         }),
         Value::UserStruct(s) => deep_recursion(|| {
-            // Fields are kept sorted by name.
             out.push_str(type_display_name(&s.type_name));
-            out.push_str(" { ");
-            for (i, (name, value)) in s.fields.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(name);
-                out.push_str(": ");
-                write_value(out, value);
-            }
-            out.push_str(" }");
+            write_fields(out, &s.fields);
         }),
         Value::UserEnum(e) => deep_recursion(|| {
             out.push_str(type_display_name(&e.type_name));
             out.push_str("::");
             out.push_str(&e.variant);
-            // A struct variant: `Shape::Rect { h: 3, w: 2 }`.
-            if let Some(p @ Value::UserStruct(s)) = &e.payload {
-                if &*s.type_name == VARIANT_FIELDS_TYPE {
-                    let mut text = String::new();
-                    write_value(&mut text, p);
-                    out.push(' ');
-                    out.push_str(text.trim_start_matches(VARIANT_FIELDS_TYPE).trim_start());
-                    return;
-                }
-            }
-            if let Some(p) = &e.payload {
-                out.push('(');
-                write_value(out, p);
-                out.push(')');
+            match &e.payload {
+                Payload::None => {}
+                Payload::One(v) => write_wrapped(out, "", v),
+                // A struct variant: `Shape::Rect { h: 3, w: 2 }`.
+                Payload::Fields(fields) => write_fields(out, fields),
             }
         }),
         Value::Closure(_) => out.push_str("<closure>"),
         Value::Option(None) => out.push_str("None"),
         Value::Option(Some(v)) => write_wrapped(out, "Some", v),
-        Value::Result(Ok(v)) => write_wrapped(out, "Ok", v),
-        Value::Result(Err(v)) => write_wrapped(out, "Err", v),
+        Value::Ok(v) => write_wrapped(out, "Ok", v),
+        Value::Err(v) => write_wrapped(out, "Err", v),
         Value::Map(entries) => {
             out.push('{');
             for (i, (k, v)) in entries.values().enumerate() {
@@ -118,6 +106,20 @@ fn write_value(out: &mut String, value: &Value) {
             out.push('}');
         }
     }
+}
+
+/// ` { h: 3, w: 2 }`, by name.
+fn write_fields(out: &mut String, fields: &Fields) {
+    out.push_str(" { ");
+    for (i, (name, value)) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(name);
+        out.push_str(": ");
+        write_value(out, value);
+    }
+    out.push_str(" }");
 }
 
 fn write_wrapped(out: &mut String, name: &str, value: &Value) {

@@ -70,6 +70,7 @@ fn verify_refuses_what_would_leave_a_frame_or_a_table() {
             code,
             release: vec![0],
             names: Vec::new(),
+            hints: Vec::new(),
             places: vec![Place(vec![Step::Index, Step::Index])],
         };
         verify(&f, &program)
@@ -97,7 +98,10 @@ fn verify_refuses_what_would_leave_a_frame_or_a_table() {
         vec![Op::Struct { d: 0, a: 0, s: 999 }, ret],
         vec![Op::ForStart { a: 1 }, ret],
         vec![Op::SetIndex { a: 0, i: 0, v: 1 }, ret],
+        vec![Op::SetIndex { a: 0, i: 1, v: 0 }, ret],
+        vec![Op::Push { a: 0, v: 0 }, ret],
         vec![Op::Variant { d: 0, e: 9 }, ret],
+        vec![Op::EnumFields { d: 0, a: 0, e: 9 }, ret],
         vec![Op::PayloadField { d: 0, a: 0, f: 9 }, ret],
         vec![Op::Unwrap { a: 0, t: 7 }, ret],
         vec![

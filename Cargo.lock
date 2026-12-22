@@ -790,6 +790,7 @@ dependencies = [
 name = "flux_value"
 version = "0.5.0"
 dependencies = [
+ "serde",
  "smallvec",
  "stacker",
 ]

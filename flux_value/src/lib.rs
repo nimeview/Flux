@@ -2,8 +2,10 @@ mod arith;
 mod convert;
 mod display;
 mod heap;
+mod name;
 mod ops;
 mod tagged;
+mod text;
 mod width;
 
 pub use arith::{
@@ -11,18 +13,22 @@ pub use arith::{
     negate, promote_int, values_equal, ArithError, BitOp, NumOp,
 };
 pub use convert::{is_tag_representable, tagged_to_value, value_to_tagged};
-pub use display::{binding_display_name, render, type_display_name, TUPLE_TYPE};
+pub use display::{
+    binding_display_name, render, type_display_name, TUPLE_TYPE, VARIANT_FIELDS_TYPE,
+};
 pub use heap::{
     array_finish, array_get, array_len, array_push, clear_for_tests, concat_strings, enum_payload,
     enum_variant_is, get_array, get_enum, get_string, heap_scope, heap_stats, int_range,
     intern_string, make_int_range_array, store_enum, HeapScope, HeapStats, MAX_CALL_DEPTH,
     MAX_COLLECTION_LEN, MAX_STRING_LEN,
 };
+pub use name::{Name, Names};
 pub use ops::{float_from_f64, float_to_f64, int_from_i64, int_to_i64};
 pub use tagged::{
     float_tag, int_tag, tag_float_width, tag_int_width, tag_kind, TaggedVal, TAG_ARRAY, TAG_BOOL,
     TAG_CHAR, TAG_ENUM, TAG_ERROR, TAG_FLOAT, TAG_INT, TAG_STRING, TAG_UNIT,
 };
+pub use text::Text;
 pub use width::{FloatWidth, IntWidth, OverflowError};
 
 use std::collections::HashMap;
@@ -40,19 +46,23 @@ pub enum Value {
     },
     Char(u32),
     Bool(bool),
-    String(String),
+    Unit,
+    // Up to here a value owns nothing, which is then one comparison.
+    String(Text),
     /// Shared and copied on write: reading or passing an array is O(1);
     /// mutation (`Arc::make_mut`) copies only if another value still holds it.
     Array(std::sync::Arc<Vec<Value>>),
-    /// Structs and enums are behind a pointer so that `Value` stays 32
-    /// bytes (inline, they made it 72, and every stack push/pop a slow block
-    /// copy). They are immutable once built, so copies share them, like arrays.
+    /// Structs and enums are behind a pointer so that `Value` stays 16
+    /// bytes: a register, an operand, or an array element is one short copy. They are immutable once built, so copies share them, like arrays.
     UserStruct(std::sync::Arc<StructValue>),
     UserEnum(std::sync::Arc<EnumValue>),
     /// A closure with captures; one without is its function's name, a `String`.
     Closure(std::sync::Arc<ClosureValue>),
     Option(Option<Box<Value>>),
-    Result(Result<Box<Value>, Box<Value>>),
+    /// The two of `Result[T, E]`. (One variant holding a Rust `Result` would
+    /// not fit in 16 bytes.)
+    Ok(Box<Value>),
+    Err(Box<Value>),
     /// `Map[K, V]`, ordered by key; each entry keeps the key's own value
     /// (with its integer width). Shared and copied on write, like arrays.
     Map(std::sync::Arc<std::collections::BTreeMap<MapKey, (Value, Value)>>),
@@ -63,7 +73,6 @@ pub enum Value {
     /// instance; when the last one goes, the executor that made it drops
     /// the instance's state and subscriptions (see [`InstanceRef`]).
     Instance(std::sync::Arc<InstanceRef>),
-    Unit,
 }
 
 impl Clone for Value {
@@ -98,7 +107,8 @@ impl Value {
             Self::UserEnum(e) => Self::UserEnum(e.clone()),
             Self::Closure(c) => Self::Closure(c.clone()),
             Self::Option(o) => Self::Option(o.clone()),
-            Self::Result(r) => Self::Result(r.clone()),
+            Self::Ok(v) => Self::Ok(v.clone()),
+            Self::Err(v) => Self::Err(v.clone()),
             Self::Map(m) => Self::Map(m.clone()),
             Self::Bytes(b) => Self::Bytes(b.clone()),
             Self::Instance(i) => Self::Instance(i.clone()),
@@ -192,33 +202,6 @@ pub struct ClosureValue {
     pub captured: Vec<Value>,
 }
 
-/// A type's, variant's, or field's name, shared: building a value copies a
-/// pointer, not the text.
-pub type Name = std::sync::Arc<str>;
-
-/// The one shared copy of `name`, so that equal names are usually the same
-/// pointer. Names in a program are few; they are never freed.
-pub fn intern_name(name: &str) -> Name {
-    static NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Name>>> =
-        std::sync::OnceLock::new();
-    let mut names = NAMES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(shared) = names.get(name) {
-        return shared.clone();
-    }
-    let shared = Name::from(name);
-    names.insert(shared.clone());
-    shared
-}
-
-/// Whether two names are equal; fast when both are interned and equal.
-#[inline]
-pub fn same_name(a: &Name, b: &Name) -> bool {
-    std::sync::Arc::ptr_eq(a, b) || a == b
-}
-
 #[derive(Debug, Clone)]
 pub struct StructValue {
     pub type_name: Name,
@@ -229,80 +212,117 @@ pub struct StructValue {
 pub struct EnumValue {
     pub type_name: Name,
     pub variant: Name,
-    pub payload: Option<Value>,
+    pub payload: Payload,
 }
 
-/// A struct's fields, sorted by name: a lookup compares a few short names,
-/// and equal structs hold their fields in the same order. Up to two live
-/// inside the struct itself, so a pair, a tuple of two, or a tree node is
-/// one allocation. (A `HashMap` cost one for the table and one per name.)
+/// What a variant carries.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Fields(smallvec::SmallVec<[(Name, Value); 2]>);
+pub enum Payload {
+    #[default]
+    None,
+    One(Value),
+    /// The fields of a struct variant, `Rect { w: 2, h: 3 }`, held by the
+    /// variant itself: one allocation, not two.
+    Fields(Fields),
+}
+
+impl From<Option<Value>> for Payload {
+    /// The compiler builds a struct variant's fields as a struct named
+    /// [`display::VARIANT_FIELDS_TYPE`]; its fields are taken over.
+    fn from(payload: Option<Value>) -> Self {
+        match payload {
+            None => Self::None,
+            Some(Value::UserStruct(mut s)) if &*s.type_name == display::VARIANT_FIELDS_TYPE => {
+                Self::Fields(std::mem::take(&mut std::sync::Arc::make_mut(&mut s).fields))
+            }
+            Some(value) => Self::One(value),
+        }
+    }
+}
+
+/// A struct's fields in the order of their names. The names are the type's
+/// and shared; up to two values live inside the struct itself, so a pair, a
+/// tuple of two, or a tree node is one allocation.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fields {
+    names: Names,
+    values: smallvec::SmallVec<[Value; 2]>,
+}
 
 impl Fields {
-    pub fn with_capacity(n: usize) -> Self {
-        Self(smallvec::SmallVec::with_capacity(n))
+    /// Fields called `names`, with their values in that order.
+    #[inline]
+    pub fn new(names: Names, values: impl IntoIterator<Item = Value>) -> Self {
+        let values: smallvec::SmallVec<_> = values.into_iter().collect();
+        assert_eq!(names.len(), values.len(), "a value for each field");
+        Self { names, values }
+    }
+
+    /// Like [`Self::new`], for the common two.
+    #[inline]
+    pub fn two(names: Names, a: Value, b: Value) -> Self {
+        assert_eq!(names.len(), 2, "a value for each field");
+        Self {
+            names,
+            values: [a, b].into(),
+        }
     }
 
     /// The fields of `pairs`, in any order; a later duplicate name wins.
     pub fn from_pairs(pairs: impl IntoIterator<Item = (Name, Value)>) -> Self {
-        let mut fields: smallvec::SmallVec<[(Name, Value); 2]> = pairs.into_iter().collect();
+        let mut pairs: smallvec::SmallVec<[(Name, Value); 4]> = pairs.into_iter().collect();
         // Stable, so of two equal names the later stays last.
-        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs.sort_by_key(|(name, _)| *name);
         let mut i = 1;
-        while i < fields.len() {
-            if fields[i].0 == fields[i - 1].0 {
-                fields.remove(i - 1);
+        while i < pairs.len() {
+            if pairs[i].0 == pairs[i - 1].0 {
+                pairs.remove(i - 1);
             } else {
                 i += 1;
             }
         }
-        Self(fields)
+        let names: smallvec::SmallVec<[Name; 8]> = pairs.iter().map(|(n, _)| *n).collect();
+        Self::new(Names::new(&names), pairs.into_iter().map(|(_, v)| v))
     }
 
-    /// The fields of `pairs`, which are in the order of their names, each once.
-    pub fn from_sorted(pairs: impl IntoIterator<Item = (Name, Value)>) -> Self {
-        let fields = Self(pairs.into_iter().collect());
-        debug_assert!(fields.0.windows(2).all(|w| w[0].0 < w[1].0));
-        fields
+    pub fn names(&self) -> Names {
+        self.names
     }
 
+    /// The value of the field at `i`, a [`Names::position`] of [`Self::names`].
     #[inline]
-    fn position_of(&self, name: &Name) -> Option<usize> {
-        self.0
-            .iter()
-            .position(|(n, _)| std::sync::Arc::ptr_eq(n, name))
-            .or_else(|| self.position(name).ok())
+    pub fn at_mut(&mut self, i: usize) -> Option<&mut Value> {
+        self.values.get_mut(i)
     }
 
-    /// Like [`Self::get`], and faster when names are interned.
+    /// Like [`Self::get`], and faster: `hint` is where the field may be.
     #[inline]
-    pub fn named(&self, name: &Name) -> Option<&Value> {
-        self.position_of(name).map(|i| &self.0[i].1)
-    }
-
-    #[inline]
-    pub fn named_mut(&mut self, name: &Name) -> Option<&mut Value> {
-        self.position_of(name).map(|i| &mut self.0[i].1)
+    pub fn named(&self, name: Name, hint: usize) -> Option<&Value> {
+        self.values.get(self.names.position(name, hint)?)
     }
 
     fn position(&self, name: &str) -> Result<usize, usize> {
-        self.0.binary_search_by(|(n, _)| (**n).cmp(name))
+        self.names.binary_search_by(|n| (**n).cmp(name))
     }
 
     pub fn get(&self, name: &str) -> Option<&Value> {
-        self.position(name).ok().map(|i| &self.0[i].1)
+        self.position(name).ok().map(|i| &self.values[i])
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut Value> {
-        self.position(name).ok().map(|i| &mut self.0[i].1)
+        self.position(name).ok().map(|i| &mut self.values[i])
     }
 
     /// Sets `name` to `value`, adding the field if it is new.
-    pub fn insert(&mut self, name: impl Into<Name> + AsRef<str>, value: Value) {
-        match self.position(name.as_ref()) {
-            Ok(i) => self.0[i].1 = value,
-            Err(i) => self.0.insert(i, (name.into(), value)),
+    pub fn insert(&mut self, name: &str, value: Value) {
+        match self.position(name) {
+            Ok(i) => self.values[i] = value,
+            Err(i) => {
+                let mut names = self.names.to_vec();
+                names.insert(i, name.into());
+                self.names = Names::new(&names);
+                self.values.insert(i, value);
+            }
         }
     }
 
@@ -311,28 +331,28 @@ impl Fields {
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.values.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.values.is_empty()
     }
 
     /// Names and values, by name.
     pub fn iter(&self) -> impl Iterator<Item = (&Name, &Value)> {
-        self.0.iter().map(|(n, v)| (n, v))
+        self.names.iter().zip(&self.values)
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &Name> {
-        self.0.iter().map(|(n, _)| n)
+        self.names.iter()
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Value> {
-        self.0.iter().map(|(_, v)| v)
+        self.values.iter()
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        self.0.iter_mut().map(|(_, v)| v)
+        self.values.iter_mut()
     }
 }
 
@@ -345,37 +365,31 @@ impl std::ops::Index<&str> for Fields {
 
 impl From<HashMap<String, Value>> for Fields {
     fn from(map: HashMap<String, Value>) -> Self {
-        Self::from_pairs(map.into_iter().map(|(k, v)| (Name::from(k), v)))
+        map.into_iter().collect()
     }
 }
 
-impl FromIterator<(String, Value)> for Fields {
-    fn from_iter<I: IntoIterator<Item = (String, Value)>>(iter: I) -> Self {
-        Self::from_pairs(iter.into_iter().map(|(k, v)| (Name::from(k), v)))
+impl<N: Into<Name>> FromIterator<(N, Value)> for Fields {
+    fn from_iter<I: IntoIterator<Item = (N, Value)>>(iter: I) -> Self {
+        Self::from_pairs(iter.into_iter().map(|(k, v)| (k.into(), v)))
     }
 }
 
-impl FromIterator<(Name, Value)> for Fields {
-    fn from_iter<I: IntoIterator<Item = (Name, Value)>>(iter: I) -> Self {
-        Self::from_pairs(iter)
-    }
-}
-
-/// `"0"`, `"1"`, …: a tuple's field names, shared.
+/// `"0"`, `"1"`, …: a tuple's field names.
 pub fn index_name(i: usize) -> Name {
-    static NAMES: std::sync::OnceLock<Vec<Name>> = std::sync::OnceLock::new();
-    let names = NAMES.get_or_init(|| (0..32).map(|i| intern_name(&i.to_string())).collect());
-    names
+    static NAMES: std::sync::LazyLock<Vec<Name>> =
+        std::sync::LazyLock::new(|| (0..32).map(|i: usize| i.to_string().into()).collect());
+    NAMES
         .get(i)
-        .cloned()
-        .unwrap_or_else(|| Name::from(i.to_string()))
+        .copied()
+        .unwrap_or_else(|| i.to_string().into())
 }
 
 /// The type name all tuples share.
 pub fn tuple_type_name() -> Name {
-    static NAME: std::sync::OnceLock<Name> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| intern_name(display::TUPLE_TYPE))
-        .clone()
+    static NAME: std::sync::LazyLock<Name> =
+        std::sync::LazyLock::new(|| display::TUPLE_TYPE.into());
+    *NAME
 }
 
 /// Runs `f`, which recurses into a struct or enum's parts, on a stack that
@@ -417,10 +431,15 @@ impl Value {
     }
 }
 
+/// Whether the stack is too short to drop one more level on it.
+fn stack_is_low() -> bool {
+    stacker::remaining_stack().is_none_or(|left| left < 64 * 1024)
+}
+
 // Dropping the last reference to a long recursive value recurses through it.
 impl Drop for StructValue {
     fn drop(&mut self) {
-        if self.fields.values().any(Value::holds_values) {
+        if self.fields.values().any(Value::holds_values) && stack_is_low() {
             let fields = std::mem::take(&mut self.fields);
             deep_recursion(|| drop(fields));
         }
@@ -429,8 +448,13 @@ impl Drop for StructValue {
 
 impl Drop for EnumValue {
     fn drop(&mut self) {
-        if self.payload.as_ref().is_some_and(Value::holds_values) {
-            let payload = self.payload.take();
+        let nested = match &self.payload {
+            Payload::None => false,
+            Payload::One(v) => v.holds_values(),
+            Payload::Fields(f) => f.values().any(Value::holds_values),
+        };
+        if nested && stack_is_low() {
+            let payload = std::mem::take(&mut self.payload);
             deep_recursion(|| drop(payload));
         }
     }
@@ -442,7 +466,7 @@ pub enum MapKey {
     Bool(bool),
     Int(i128),
     Char(u32),
-    String(String),
+    String(Text),
 }
 
 impl MapKey {
@@ -478,13 +502,17 @@ impl Value {
     pub fn user_enum(
         type_name: impl Into<Name>,
         variant: impl Into<Name>,
-        payload: Option<Value>,
+        payload: impl Into<Payload>,
     ) -> Self {
         Self::UserEnum(std::sync::Arc::new(EnumValue {
             type_name: type_name.into(),
             variant: variant.into(),
-            payload,
+            payload: payload.into(),
         }))
+    }
+
+    pub fn string(text: impl Into<Text>) -> Self {
+        Self::String(text.into())
     }
 
     pub fn array(items: Vec<Value>) -> Self {
@@ -553,7 +581,7 @@ impl Value {
             Self::UserEnum(_) => "Enum",
             Self::Closure(_) => "Closure",
             Self::Option(_) => "Option",
-            Self::Result(_) => "Result",
+            Self::Ok(_) | Self::Err(_) => "Result",
             Self::Map(_) => "Map",
             Self::Bytes(_) => "Bytes",
             Self::Instance(_) => "Instance",
@@ -569,10 +597,9 @@ impl Value {
 
 #[cfg(test)]
 mod size_tests {
-    /// Every operand push/pop moves a `Value`; past 64 bytes the move
-    /// became a block copy that dominated the VM loop.
+    /// Every register write and array element is a `Value`.
     #[test]
     fn value_stays_small() {
-        assert!(std::mem::size_of::<super::Value>() <= 32);
+        assert_eq!(std::mem::size_of::<super::Value>(), 16);
     }
 }

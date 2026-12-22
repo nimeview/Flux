@@ -26,7 +26,7 @@ fn eval_const_hir_expr(expr: &HirExpr) -> Option<Value> {
         HirExpr::Int { value, .. } => literal_integer_value(*value),
         HirExpr::Float { value, .. } => Some(Value::float_f64(*value)),
         HirExpr::Bool { value, .. } => Some(Value::Bool(*value)),
-        HirExpr::String { value, .. } => Some(Value::String(value.clone())),
+        HirExpr::String { value, .. } => Some(Value::string(value.clone())),
         HirExpr::Unary { op, expr, .. } => match op {
             flux_syntax::UnaryOp::Neg => flux_value::negate(&eval_const_hir_expr(expr)?).ok(),
             flux_syntax::UnaryOp::Not => match eval_const_hir_expr(expr)? {
@@ -115,7 +115,7 @@ fn eval_const_binary(op: BinaryOp, left: Value, right: Value) -> Option<Value> {
         }
     };
     if let (NumOp::Add, Value::String(a), Value::String(b)) = (num_op, &left, &right) {
-        return Some(Value::String(format!("{a}{b}")));
+        return Some(Value::string(format!("{a}{b}")));
     }
     flux_value::binary(num_op, &left, &right).ok()
 }
@@ -156,7 +156,10 @@ fn const_value_to_hir(value: Value, span: Span) -> Option<HirExpr> {
             span,
         },
         Value::Bool(b) => HirExpr::Bool { value: b, span },
-        Value::String(s) => HirExpr::String { value: s, span },
+        Value::String(s) => HirExpr::String {
+            value: s.to_string(),
+            span,
+        },
         _ => return None,
     })
 }

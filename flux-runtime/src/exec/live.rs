@@ -12,6 +12,7 @@
 //! when its last handle is dropped, the mailbox notes it, and the executor
 //! removes it at the end of the outermost batch (no code of it runs then).
 
+use flux_value::{Fields, Payload};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -501,15 +502,15 @@ fn instances_in(value: &RuntimeValue, out: &mut Vec<u64>) {
         RuntimeValue::Instance(instance) => out.push(instance.id),
         RuntimeValue::Array(items) => items.iter().for_each(|v| instances_in(v, out)),
         RuntimeValue::UserStruct(s) => s.fields.values().for_each(|v| instances_in(v, out)),
-        RuntimeValue::UserEnum(e) => {
-            if let Some(p) = &e.payload {
-                instances_in(p, out);
-            }
-        }
+        RuntimeValue::UserEnum(e) => match &e.payload {
+            Payload::None => {}
+            Payload::One(v) => instances_in(v, out),
+            Payload::Fields(f) => f.values().for_each(|v| instances_in(v, out)),
+        },
         RuntimeValue::Closure(c) => c.captured.iter().for_each(|v| instances_in(v, out)),
-        RuntimeValue::Option(Some(v))
-        | RuntimeValue::Result(Ok(v))
-        | RuntimeValue::Result(Err(v)) => instances_in(v, out),
+        RuntimeValue::Option(Some(v)) | RuntimeValue::Ok(v) | RuntimeValue::Err(v) => {
+            instances_in(v, out)
+        }
         RuntimeValue::Map(entries) => entries.values().for_each(|(_, v)| instances_in(v, out)),
         _ => {}
     })
@@ -526,33 +527,37 @@ pub(super) fn without_handles(value: &RuntimeValue) -> RuntimeValue {
     replace_handles(value)
 }
 
+fn replace_in_fields(fields: &Fields) -> Fields {
+    Fields::new(fields.names(), fields.values().map(replace_handles))
+}
+
 fn replace_handles(value: &RuntimeValue) -> RuntimeValue {
     stacker::maybe_grow(64 * 1024, 1024 * 1024, || match value {
         RuntimeValue::Instance(instance) => {
-            RuntimeValue::String(format!("\0instance#{}", instance.id))
+            RuntimeValue::string(format!("\0instance#{}", instance.id))
         }
         RuntimeValue::Array(items) => {
             RuntimeValue::array(items.iter().map(replace_handles).collect())
         }
-        RuntimeValue::UserStruct(s) => RuntimeValue::user_struct(
-            s.type_name.clone(),
-            s.fields
-                .iter()
-                .map(|(k, v)| (k.clone(), replace_handles(v)))
-                .collect::<flux_value::Fields>(),
-        ),
+        RuntimeValue::UserStruct(s) => {
+            RuntimeValue::user_struct(s.type_name, replace_in_fields(&s.fields))
+        }
         RuntimeValue::UserEnum(e) => RuntimeValue::user_enum(
-            e.type_name.clone(),
-            e.variant.clone(),
-            e.payload.as_ref().map(replace_handles),
+            e.type_name,
+            e.variant,
+            match &e.payload {
+                Payload::None => Payload::None,
+                Payload::One(v) => Payload::One(replace_handles(v)),
+                Payload::Fields(f) => Payload::Fields(replace_in_fields(f)),
+            },
         ),
         RuntimeValue::Closure(c) => RuntimeValue::Closure(Arc::new(flux_value::ClosureValue {
             function: c.function.clone(),
             captured: c.captured.iter().map(replace_handles).collect(),
         })),
         RuntimeValue::Option(Some(v)) => RuntimeValue::Option(Some(Box::new(replace_handles(v)))),
-        RuntimeValue::Result(Ok(v)) => RuntimeValue::Result(Ok(Box::new(replace_handles(v)))),
-        RuntimeValue::Result(Err(v)) => RuntimeValue::Result(Err(Box::new(replace_handles(v)))),
+        RuntimeValue::Ok(v) => RuntimeValue::Ok(Box::new(replace_handles(v))),
+        RuntimeValue::Err(v) => RuntimeValue::Err(Box::new(replace_handles(v))),
         RuntimeValue::Map(entries) => RuntimeValue::Map(Arc::new(
             entries
                 .iter()

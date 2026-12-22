@@ -3,7 +3,7 @@
 use crate::heap::{get_array, get_enum, get_string, intern_string, store_enum};
 use crate::ops::{float_to_f64, int_to_i64};
 use crate::tagged::{float_tag, int_tag, tag_float_width, tag_int_width, tag_kind};
-use crate::{TaggedVal, Value, TAG_ARRAY, TAG_BOOL, TAG_CHAR, TAG_ENUM, TAG_STRING};
+use crate::{Payload, TaggedVal, Value, TAG_ARRAY, TAG_BOOL, TAG_CHAR, TAG_ENUM, TAG_STRING};
 
 /// Encode a runtime value into the JIT slot representation.
 pub fn value_to_tagged(v: &Value) -> TaggedVal {
@@ -28,14 +28,20 @@ pub fn value_to_tagged(v: &Value) -> TaggedVal {
             TaggedVal::from_array_id(crate::heap::store_array(items))
         }
         Value::UserEnum(e) => {
-            let p = crate::deep_recursion(|| e.payload.as_ref().map(value_to_tagged));
+            let p = crate::deep_recursion(|| match &e.payload {
+                Payload::None => None,
+                Payload::One(v) => Some(value_to_tagged(v)),
+                // Like a struct: no tagged form.
+                Payload::Fields(_) => Some(TaggedVal::UNIT),
+            });
             TaggedVal::from_enum_id(store_enum(&e.type_name, &e.variant, p))
         }
         Value::Unit => TaggedVal::UNIT,
         Value::UserStruct(_)
         | Value::Closure(_)
         | Value::Option(_)
-        | Value::Result(_)
+        | Value::Ok(_)
+        | Value::Err(_)
         | Value::Map(_)
         | Value::Instance(_)
         | Value::Bytes(_) => TaggedVal::UNIT,
@@ -54,13 +60,16 @@ pub fn is_tag_representable(v: &Value) -> bool {
         | Value::String(_)
         | Value::Unit => true,
         Value::Array(items) => items.iter().all(is_tag_representable),
-        Value::UserEnum(e) => {
-            crate::deep_recursion(|| e.payload.as_ref().is_none_or(is_tag_representable))
-        }
+        Value::UserEnum(e) => crate::deep_recursion(|| match &e.payload {
+            Payload::None => true,
+            Payload::One(v) => is_tag_representable(v),
+            Payload::Fields(_) => false,
+        }),
         Value::UserStruct(_)
         | Value::Closure(_)
         | Value::Option(_)
-        | Value::Result(_)
+        | Value::Ok(_)
+        | Value::Err(_)
         | Value::Map(_)
         | Value::Instance(_)
         | Value::Bytes(_) => false,
@@ -90,7 +99,7 @@ pub fn tagged_to_value(tv: TaggedVal) -> Value {
             .map(|elems| Value::array(elems.into_iter().map(tagged_to_value).collect()))
             .unwrap_or(Value::Unit),
         TAG_STRING => get_string(tv.data)
-            .map(Value::String)
+            .map(Value::string)
             .unwrap_or(Value::Unit),
         TAG_ENUM => get_enum(tv.data)
             .map(|(type_name, variant, payload)| {

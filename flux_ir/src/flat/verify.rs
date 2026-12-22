@@ -1,4 +1,4 @@
-use super::{FlatFn, FlatProgram, Op, Step};
+use super::{FlatFn, FlatProgram, Op, Shape, Step};
 
 /// Checks that `f` cannot leave its registers, its code, or `program`'s
 /// tables. The interpreter does not check these again.
@@ -21,7 +21,12 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
     let regs = usize::from(f.regs);
     let one = |r: u16| usize::from(r) < regs;
     let span = |a: u16, n: usize| usize::from(a) + n <= regs;
-    let name = |n: u16| usize::from(n) < f.names.len();
+    // An operand's name is used with its hint.
+    let name = |n: u16| usize::from(n) < f.names.len() && usize::from(n) < f.hints.len();
+    let shape = |a: u16, s: &Shape| {
+        let n = s.order.len();
+        span(a, n) && s.names.len() == n && s.order.iter().all(|at| usize::from(*at) < n)
+    };
     for (at, op) in f.code.iter().enumerate() {
         if op.target().is_some_and(|t| usize::from(t) >= f.code.len()) {
             return fail(at, "jump out of the code");
@@ -43,6 +48,11 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             Op::Unwrap { a, .. } => one(a),
             Op::Variant { d, e } => one(d) && usize::from(e) < program.variants.len(),
             Op::Enum { d, a, e } => one(d) && one(a) && usize::from(e) < program.variants.len(),
+            Op::EnumFields { d, a, e } => {
+                let v = program.variants.get(usize::from(e));
+                let fields = v.and_then(|v| program.shapes.get(usize::from(v.fields?)));
+                one(d) && fields.is_some_and(|s| shape(a, s))
+            }
             Op::JumpVariant { a, n, .. } => one(a) && name(n),
             Op::IndexField { f, d, a, i } => one(d) && one(a) && one(i) && name(f.into()),
             Op::SetPlace { p, a, i, v } => f.places.get(usize::from(p)).is_some_and(|p| {
@@ -50,7 +60,7 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
                 let apart = !(usize::from(i)..usize::from(i) + keys).contains(&usize::from(a));
                 let named =
                     |s: &Step| matches!(s, Step::Index) || matches!(s, Step::Field(n) if name(*n));
-                one(a) && one(v) && span(i, keys) && apart && p.0.iter().all(named)
+                one(a) && one(v) && a != v && span(i, keys) && apart && p.0.iter().all(named)
             }),
             Op::Small { d, .. } => one(d),
             Op::Const { d, k } => one(d) && usize::from(k) < program.consts.len(),
@@ -64,7 +74,7 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             | Op::Compare { d, a, b, .. }
             | Op::Index { d, a, i: b } => one(d) && one(a) && one(b),
             // It holds both `a` and `i` at once.
-            Op::SetIndex { a, i, v } => one(a) && one(i) && one(v) && a != i,
+            Op::SetIndex { a, i, v } => one(a) && one(i) && one(v) && a != i && a != v,
             Op::Cast { d, a, ty: n }
             | Op::Field { d, a, f: n }
             | Op::IsVariant { d, a, n }
@@ -74,16 +84,16 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             | Op::JumpCmpSmall { a, .. }
             | Op::JumpNotSmall { a, .. }
             | Op::Return { a } => one(a),
-            Op::JumpCmp { a, b, .. } | Op::JumpNot { a, b, .. } | Op::Push { a, v: b } => {
-                one(a) && one(b)
-            }
+            Op::JumpCmp { a, b, .. } | Op::JumpNot { a, b, .. } => one(a) && one(b),
+            // What is stored is read while `a` is being written.
+            Op::Push { a, v } => one(a) && one(v) && a != v,
             Op::Array { d, a, n } => one(d) && span(a, usize::from(n)),
             Op::Struct { d, a, s } => {
                 one(d)
-                    && program.shapes.get(usize::from(s)).is_some_and(|s| {
-                        let n = s.fields.len();
-                        span(a, n) && s.fields.iter().all(|(_, at)| usize::from(*at) < n)
-                    })
+                    && program
+                        .shapes
+                        .get(usize::from(s))
+                        .is_some_and(|s| shape(a, s))
             }
             Op::ForStart { a } => span(a, 2),
             Op::ForNext { d, a, .. } => one(d) && span(a, 2),

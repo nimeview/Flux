@@ -691,7 +691,7 @@ impl Executor {
 
     pub fn get_string(&self, name: &str) -> Option<String> {
         match self.graph.get_by_name(name)? {
-            RuntimeValue::String(s) => Some(s.clone()),
+            RuntimeValue::String(s) => Some(s.to_string()),
             _ => None,
         }
     }

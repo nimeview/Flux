@@ -61,7 +61,7 @@ pub(crate) fn resolve_load(
         return v.clone();
     }
     if functions.contains_key(name) || flux_std::is_builtin_fn(name) {
-        return RuntimeValue::String(name.to_string());
+        return RuntimeValue::string(name.to_string());
     }
     debug_assert_vm(
         false,

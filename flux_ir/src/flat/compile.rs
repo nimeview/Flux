@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use flux_value::{intern_name, Name};
+use flux_value::{Name, Names};
 
 use super::moves::move_last_uses;
-use super::{Arith, Bits, Cmp, FlatFn, FlatProgram, Op, Place, Reg, Shape, Step, Wrap};
+use super::{Arith, Bits, Cmp, FlatFn, FlatProgram, Op, Place, Reg, Shape, Step, Variant, Wrap};
 use crate::{CompiledFunction, CompiledProgram, Inst, IrStmt, IrValue, PlaceOp, PlaceStep};
 use crate::{SourceLoc, StmtBlock};
 
@@ -41,6 +41,19 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
         out.fns.push(compiled.ok());
     }
     out.consts = tables.consts;
+    for f in out.fns.iter_mut().flatten() {
+        let hint = |name: &Name| {
+            let mut found = tables
+                .shapes
+                .iter()
+                .filter_map(|s| s.names.position(*name, 0));
+            found
+                .next()
+                .and_then(|at| u16::try_from(at).ok())
+                .unwrap_or(0)
+        };
+        f.hints = f.names.iter().map(hint).collect();
+    }
     out.shapes = tables.shapes;
     out.variants = tables.variants;
     // An instance ends when its last holder goes, and a program can tell
@@ -61,8 +74,7 @@ struct Tables {
     consts: Vec<IrValue>,
     const_ids: HashMap<ConstKey, u16>,
     shapes: Vec<Shape>,
-    variants: Vec<(Name, Name)>,
-    variant_ids: HashMap<(Name, Name), u16>,
+    variants: Vec<Variant>,
 }
 
 /// A constant's identity: floats by their bits, so `-0.0` is not `0.0`.
@@ -93,15 +105,13 @@ impl Tables {
         Ok(k)
     }
 
-    fn variant(&mut self, type_name: &str, variant: &str) -> Result<u16> {
-        let key = (intern_name(type_name), intern_name(variant));
-        if let Some(&id) = self.variant_ids.get(&key) {
-            return Ok(id);
-        }
-        let id = u16::try_from(self.variants.len()).map_err(|_| Unsupported)?;
-        self.variants.push(key.clone());
-        self.variant_ids.insert(key, id);
-        Ok(id)
+    fn variant(&mut self, variant: Variant) -> Result<u16> {
+        let at = self.variants.iter().position(|v| *v == variant);
+        let at = at.unwrap_or_else(|| {
+            self.variants.push(variant);
+            self.variants.len() - 1
+        });
+        u16::try_from(at).map_err(|_| Unsupported)
     }
 
     fn shape(&mut self, shape: Shape) -> Result<u16> {
@@ -154,6 +164,7 @@ fn compile_fn(
                 slots: (0..locals).map(|s| s < params).collect(),
             },
             loops: Vec::new(),
+            alias: HashMap::new(),
         };
         cx.tail_stmts(&f.body)?;
         if u16::try_from(cx.code.len()).is_err() {
@@ -167,6 +178,7 @@ fn compile_fn(
                 regs: cx.regs,
                 code: cx.code,
                 names: cx.names,
+                hints: Vec::new(),
                 places: cx.places,
                 locs: cx.locs,
                 release: cx.shared.into_iter().collect(),
@@ -250,6 +262,8 @@ struct Compiler<'a> {
     label: usize,
     bound: Bound,
     loops: Vec<Loop>,
+    /// Locals that are another name for a parameter: what a `match` looks at.
+    alias: HashMap<Reg, Reg>,
 }
 
 impl Compiler<'_> {
@@ -264,7 +278,7 @@ impl Compiler<'_> {
     fn name(&mut self, name: &str) -> Result<u16> {
         let at = self.names.iter().position(|n| **n == *name);
         let at = at.unwrap_or_else(|| {
-            self.names.push(intern_name(name));
+            self.names.push(name.into());
             self.names.len() - 1
         });
         u16::try_from(at).map_err(|_| Unsupported)
@@ -397,6 +411,7 @@ impl Compiler<'_> {
             | Op::IndexField { d, .. }
             | Op::Variant { d, .. }
             | Op::Enum { d, .. }
+            | Op::EnumFields { d, .. }
             | Op::Wrap { d, .. }
             | Op::IsVariant { d, .. }
             | Op::Payload { d, .. }
@@ -484,6 +499,10 @@ impl Compiler<'_> {
         if slot < self.params && !self.program.templates.is_empty() {
             return Err(Unsupported);
         }
+        // Parameters are not assigned, which is why one can have two names.
+        if self.alias.values().any(|&p| p == slot) || self.alias.contains_key(&slot) {
+            return Err(Unsupported);
+        }
         self.settle(|o| matches!(o, Operand::Local(s) if s == slot));
         Ok(())
     }
@@ -512,7 +531,7 @@ impl Compiler<'_> {
     fn read_local(&mut self, slot: u32) -> Result<Reg> {
         let slot = self.slot(slot)?;
         if self.bound.dead || self.bound.slots[usize::from(slot)] {
-            Ok(slot)
+            Ok(self.alias.get(&slot).copied().unwrap_or(slot))
         } else {
             Err(Unsupported)
         }
@@ -531,6 +550,9 @@ impl Compiler<'_> {
                 then_branch,
                 else_branch,
             }] if !cond.is_empty() => {
+                if is_last_arm(cond, else_branch) {
+                    return self.expr(then_branch);
+                }
                 self.settle_for(code);
                 let skip = self.jump(cond, false)?;
                 self.branches(then_branch, else_branch, &skip)?;
@@ -736,9 +758,16 @@ impl Compiler<'_> {
                 self.emit(Op::Take { d, a: slot });
                 self.bound.slots[usize::from(slot)] = false;
             }
-            Inst::BindLocal { slot, .. } => {
+            Inst::BindLocal { slot, name } => {
                 let value = self.pop()?;
-                self.write_local(*slot, value)?;
+                match value {
+                    Operand::Local(p) if p < self.params && name.starts_with(MATCH) => {
+                        let slot = self.slot(*slot)?;
+                        self.alias.insert(slot, p);
+                        self.bound.slots[usize::from(slot)] = true;
+                    }
+                    _ => self.write_local(*slot, value)?,
+                }
             }
             Inst::Block(stmts) => {
                 self.settle(|_| true);
@@ -821,15 +850,16 @@ impl Compiler<'_> {
                 let mut sorted = Vec::with_capacity(fields.len());
                 for (at, field) in fields.iter().enumerate() {
                     let at = u16::try_from(at).map_err(|_| Unsupported)?;
-                    sorted.push((intern_name(field), at));
+                    sorted.push((*field, at));
                 }
                 sorted.sort();
                 if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
                     return Err(Unsupported);
                 }
                 let s = self.tables.shape(Shape {
-                    type_name: intern_name(type_name),
-                    fields: sorted,
+                    type_name: *type_name,
+                    names: Names::new(&sorted.iter().map(|(n, _)| *n).collect::<Vec<_>>()),
+                    order: sorted.iter().map(|(_, at)| *at).collect(),
                 })?;
                 let a = self.gather(fields.len())?;
                 let d = self.push_temp(false)?;
@@ -840,7 +870,26 @@ impl Compiler<'_> {
                 variant,
                 has_payload,
             } => {
-                let e = self.tables.variant(type_name, variant)?;
+                let mut built = Variant {
+                    type_name: *type_name,
+                    name: *variant,
+                    fields: None,
+                };
+                // A struct variant's fields arrive as a struct just built.
+                if let (true, true, Some(&Op::Struct { d, a, s })) =
+                    (*has_payload, self.code.len() > self.label, self.code.last())
+                {
+                    let shape = &self.tables.shapes[usize::from(s)];
+                    if &*shape.type_name == flux_value::VARIANT_FIELDS_TYPE {
+                        built.fields = Some(s);
+                        let e = self.tables.variant(built)?;
+                        self.code.pop();
+                        self.locs.pop();
+                        self.emit(Op::EnumFields { d, a, e });
+                        return Ok(());
+                    }
+                }
+                let e = self.tables.variant(built)?;
                 if *has_payload {
                     let a = self.gather(1)?;
                     let d = self.push_temp(false)?;
@@ -1019,6 +1068,9 @@ impl Compiler<'_> {
             else_branch,
         }] = code
         {
+            if is_last_arm(cond, else_branch) {
+                return self.tail_expr(then_branch);
+            }
             if !cond.is_empty() {
                 self.settle_for(code);
                 let skip = self.jump(cond, false)?;
@@ -1407,6 +1459,22 @@ impl Compiler<'_> {
         self.emit(Op::SetIndex { a, i, v });
         Ok(())
     }
+}
+
+/// How the local that holds what a `match` looks at is called, followed by
+/// the match's place in the source; no other code writes it.
+const MATCH: &str = "\0flux_match_";
+
+/// Whether this is a match's last arm: a match covers every variant, so what
+/// comes to it is that variant, and the `()` after it is never reached.
+fn is_last_arm(cond: &[Inst], else_branch: &[Inst]) -> bool {
+    matches!(
+        (cond, else_branch),
+        (
+            [Inst::LoadLocal { .. }, Inst::VariantTagEq(_)],
+            [Inst::Const(IrValue::Unit)]
+        )
+    )
 }
 
 fn place_op(op: PlaceOp) -> Arith {

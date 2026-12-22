@@ -308,9 +308,51 @@ fn program_args() -> Vec<String> {
 /// value (including strings nested in arrays) in its quoted display form.
 fn print_text(value: &Value) -> String {
     match value {
-        Value::String(s) => s.clone(),
+        Value::String(s) => s.to_string(),
         other => other.display_string(),
     }
+}
+
+/// A builtin that cannot fail on values of the right types.
+pub type Direct = fn(&[Value]) -> Option<Value>;
+
+/// The builtins called most, for a caller that looks a name up once and
+/// calls it many times. [`call_builtin_checked`] runs the same functions.
+pub fn direct(name: &str) -> Option<Direct> {
+    Some(match name {
+        "to_string" => to_string,
+        "str_len" => str_len,
+        "str_contains" => str_contains,
+        "str_starts_with" => |args| str_ext::starts_with(args.first()?, args.get(1)?),
+        "str_ends_with" => |args| str_ext::ends_with(args.first()?, args.get(1)?),
+        "\0get_or" => methods::get_or,
+        _ => return None,
+    })
+}
+
+fn to_string(args: &[Value]) -> Option<Value> {
+    Some(match args.first()? {
+        Value::String(s) => Value::String(s.clone()),
+        Value::Int {
+            width: flux_value::IntWidth::I64,
+            bits,
+        } => Value::String(flux_value::Text::of(*bits as i64)),
+        other => Value::string(other.display_string()),
+    })
+}
+
+fn str_len(args: &[Value]) -> Option<Value> {
+    Some(Value::int_i64(match args.first()? {
+        Value::String(s) => s.chars().count() as i64,
+        _ => 0,
+    }))
+}
+
+fn str_contains(args: &[Value]) -> Option<Value> {
+    Some(Value::Bool(match (args.first(), args.get(1)) {
+        (Some(Value::String(h)), Some(Value::String(n))) => h.contains(n.as_str()),
+        _ => false,
+    }))
 }
 
 pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
@@ -331,7 +373,7 @@ pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
             Some(Value::Unit)
         }
         "args" => Some(Value::array(
-            program_args().into_iter().map(Value::String).collect(),
+            program_args().into_iter().map(Value::string).collect(),
         )),
         "len" => {
             let n = match args.first()? {
@@ -412,18 +454,12 @@ pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
         // or closures, which this value-only builtin layer can't do. The VM
         // (`flux-runtime/src/exec.rs::call_function`) intercepts these names before
         // ever reaching `call_builtin`, so they're intentionally unhandled here.
-        "str_len" => {
-            let n = match args.first()? {
-                Value::String(s) => s.chars().count() as i64,
-                _ => 0,
-            };
-            Some(Value::int_i64(n))
-        }
+        "str_len" => str_len(args),
         // One string per character (Unicode scalar value); `str_split(s, "")`
         // also yields empty strings at both ends.
         "str_chars" => match args.first()? {
             Value::String(s) => Some(Value::array(
-                s.chars().map(|c| Value::String(c.to_string())).collect(),
+                s.chars().map(|c| Value::string(c.to_string())).collect(),
             )),
             _ => Some(Value::array(vec![])),
         },
@@ -436,47 +472,44 @@ pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
                 Value::String(s) => s.as_str(),
                 _ => " ",
             };
-            let parts: Vec<Value> = s.split(sep).map(|p| Value::String(p.to_string())).collect();
+            let parts: Vec<Value> = s.split(sep).map(Value::string).collect();
             Some(Value::array(parts))
         }
-        "str_contains" => {
-            let (hay, needle) = match (args.first(), args.get(1)) {
-                (Some(Value::String(h)), Some(Value::String(n))) => (h, n),
-                _ => return Some(Value::Bool(false)),
-            };
-            Some(Value::Bool(hay.contains(needle.as_str())))
-        }
+        "str_contains" => str_contains(args),
         "str_trim" => {
             let s = match args.first()? {
                 Value::String(s) => s.trim().to_string(),
                 _ => String::new(),
             };
-            Some(Value::String(s))
+            Some(Value::string(s))
         }
         "str_join" => {
             let arr = match args.first()? {
                 Value::Array(a) => a,
-                _ => return Some(Value::String(String::new())),
+                _ => return Some(Value::string(String::new())),
             };
             let sep = match args.get(1) {
                 Some(Value::String(s)) => s.as_str(),
                 _ => "",
             };
-            let parts: Vec<String> = arr
-                .iter()
-                .map(|v| match v {
-                    Value::String(s) => s.clone(),
-                    other => other.display_string(),
-                })
-                .collect();
-            Some(Value::String(parts.join(sep)))
+            let mut text = String::new();
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    text.push_str(sep);
+                }
+                match v {
+                    Value::String(s) => text.push_str(s),
+                    other => text.push_str(&other.display_string()),
+                }
+            }
+            Some(Value::string(text))
         }
         "str_starts_with" => Some(str_ext::starts_with(args.first()?, args.get(1)?)?),
         "str_ends_with" => Some(str_ext::ends_with(args.first()?, args.get(1)?)?),
         "str_replace" => Some(str_ext::replace(args.first()?, args.get(1)?, args.get(2)?)?),
         "str_to_lower" => Some(str_ext::to_lower(args.first()?)?),
         "str_to_upper" => Some(str_ext::to_upper(args.first()?)?),
-        "to_string" => Some(Value::String(print_text(args.first()?))),
+        "to_string" => to_string(args),
         "parse_int" => Some(str_ext::parse_int(args.first()?)),
         "parse_float" => Some(str_ext::parse_float(args.first()?)),
         "abs" => math::abs(args.first()?),
@@ -561,14 +594,14 @@ pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
         "None" => Some(Value::Option(None)),
         "Ok" => {
             let inner = args.first().cloned().unwrap_or(Value::Unit);
-            Some(Value::Result(Ok(Box::new(inner))))
+            Some(Value::Ok(Box::new(inner)))
         }
         "Err" => {
             let inner = args
                 .first()
                 .cloned()
-                .unwrap_or(Value::String(String::new()));
-            Some(Value::Result(Err(Box::new(inner))))
+                .unwrap_or(Value::string(String::new()));
+            Some(Value::Err(Box::new(inner)))
         }
         _ => None,
     }

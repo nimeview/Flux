@@ -303,9 +303,9 @@ fn parse_payload(text: &str) -> RuntimeValue {
         _ => {}
     }
     if let Some(inner) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return RuntimeValue::String(inner.to_string());
+        return RuntimeValue::string(inner.to_string());
     }
-    RuntimeValue::String(text.to_string())
+    RuntimeValue::string(text.to_string())
 }
 
 /// One input, continued while braces are open; `None` at the end of input.

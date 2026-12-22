@@ -27,7 +27,7 @@ impl Callback {
     fn of(value: &RuntimeValue) -> Option<Self> {
         match value {
             RuntimeValue::String(name) => Some(Self {
-                function: name.clone(),
+                function: name.to_string(),
                 captured: Vec::new(),
             }),
             RuntimeValue::Closure(closure) => Some(Self {
@@ -100,7 +100,7 @@ impl Executor {
                     }
                 }
                 Inst::Try => match stack_pop(stack, "Try") {
-                    RuntimeValue::Result(Ok(v)) | RuntimeValue::Option(Some(v)) => stack.push(*v),
+                    RuntimeValue::Ok(v) | RuntimeValue::Option(Some(v)) => stack.push(*v),
                     // `Err(e)` / `None` is the function's result.
                     failed => {
                         self.pending_flow = Some((failed, FlowControl::Return));
@@ -292,7 +292,7 @@ impl Executor {
                             while let (Some(RuntimeValue::String(field)), Some(value)) =
                                 (parts.next(), parts.next())
                             {
-                                fields.insert(field, value);
+                                fields.insert(&field, value);
                             }
                         } else {
                             debug_assert_vm(false, &format!("`with` on {base:?}"));
@@ -401,11 +401,7 @@ impl Executor {
                     has_payload,
                 } => {
                     let payload = if *has_payload { stack.pop() } else { None };
-                    stack.push(RuntimeValue::user_enum(
-                        type_name.clone(),
-                        variant.clone(),
-                        payload,
-                    ));
+                    stack.push(RuntimeValue::user_enum(*type_name, *variant, payload));
                 }
                 Inst::MakeUserStruct { type_name, fields } => {
                     if stack.len() < fields.len() {
@@ -416,9 +412,9 @@ impl Executor {
                     }
                     let start = stack.len().saturating_sub(fields.len());
                     let built = flux_value::Fields::from_pairs(
-                        fields.iter().cloned().zip(stack.drain(start..)),
+                        fields.iter().copied().zip(stack.drain(start..)),
                     );
-                    stack.push(RuntimeValue::user_struct(type_name.clone(), built));
+                    stack.push(RuntimeValue::user_struct(*type_name, built));
                 }
                 Inst::MakeClosure { name, captures } => {
                     let start = stack.len().saturating_sub(*captures);
@@ -803,14 +799,10 @@ impl Executor {
             ("\0map_value", Some(RuntimeValue::Option(Some(v)))) => {
                 RuntimeValue::Option(Some(Box::new(call(self, v))))
             }
-            ("\0map_value", Some(RuntimeValue::Result(Ok(v)))) => {
-                RuntimeValue::Result(Ok(Box::new(call(self, v))))
-            }
+            ("\0map_value", Some(RuntimeValue::Ok(v))) => RuntimeValue::Ok(Box::new(call(self, v))),
             ("\0and_then", Some(RuntimeValue::Option(Some(v))))
-            | ("\0and_then", Some(RuntimeValue::Result(Ok(v)))) => call(self, v),
-            ("\0map_err", Some(RuntimeValue::Result(Err(e)))) => {
-                RuntimeValue::Result(Err(Box::new(call(self, e))))
-            }
+            | ("\0and_then", Some(RuntimeValue::Ok(v))) => call(self, v),
+            ("\0map_err", Some(RuntimeValue::Err(e))) => RuntimeValue::Err(Box::new(call(self, e))),
             // `None` and `Err` pass through `map`/`and_then`; `Ok` through `map_err`.
             ("\0map_value" | "\0and_then" | "\0map_err", Some(other)) => other.clone(),
             _ => RuntimeValue::Unit,

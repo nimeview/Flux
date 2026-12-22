@@ -87,7 +87,7 @@ fn derived_binding_rejects_transitive_io_effect() {
 #[test]
 fn forward_binding_uses_its_inferred_type() {
     let value = run_value("let a = b + \"x\"\nlet b = \"y\"\n", "a");
-    assert_eq!(value, RuntimeValue::String("yx".into()));
+    assert_eq!(value, RuntimeValue::string("yx"));
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn empty_string_source_is_readable_in_handlers() {
     compiled.executor.emit("Tick", RuntimeValue::Unit);
     assert_eq!(
         compiled.executor.get_value("s"),
-        Some(RuntimeValue::String("xx".into()))
+        Some(RuntimeValue::string("xx"))
     );
 }
 
@@ -134,7 +134,7 @@ fn empty_array_takes_its_element_type_from_context() {
     let src = "import collections { push, len }\nfn names() -> [String] {\n  let mut xs: [String] = []\n  xs = push(xs, \"a\")\n  xs\n}\nfn none() -> [Int] { [] }\nfn count(xs: [String]) -> Int { len(xs) }\nlet a = names()\nlet b = len(none())\nlet c = count([])\nlet d = push([], 1.5)\n";
     assert_eq!(
         run_value(src, "a"),
-        RuntimeValue::array(vec![RuntimeValue::String("a".into())])
+        RuntimeValue::array(vec![RuntimeValue::string("a")])
     );
     assert_eq!(run_value(src, "b"), RuntimeValue::int_i64(0));
     assert_eq!(run_value(src, "c"), RuntimeValue::int_i64(0));
@@ -170,13 +170,8 @@ fn closure_params_infer_from_typed_params_and_locals() {
     // Inside a fn, `xs: [String]` / `let ws: [String]` drive callback param
     // types (they used to fall back to `Int`); the hint does not leak out.
     let src = "import collections { filter, map }\nimport str { str_len, str_split }\nlet nums = [1, 2, 3]\nfn non_empty(xs: [String]) -> [String] { filter(xs, |w| str_len(w) > 0) }\nfn shout(s: String) -> [String] {\n  let ws: [String] = str_split(s, \" \")\n  map(ws, |w| w + \"!\")\n}\nfn big(nums: [Float]) -> [Float] { filter(nums, |x| x > 1.0) }\nlet a = non_empty([\"a\", \"\", \"b\"])\nlet b = shout(\"hi there\")\nlet c = big([0.5, 2.5])\nlet d = filter(nums, |x| x > 1)\n";
-    let strings = |xs: &[&str]| {
-        RuntimeValue::array(
-            xs.iter()
-                .map(|s| RuntimeValue::String((*s).into()))
-                .collect(),
-        )
-    };
+    let strings =
+        |xs: &[&str]| RuntimeValue::array(xs.iter().map(|s| RuntimeValue::string(*s)).collect());
     assert_eq!(run_value(src, "a"), strings(&["a", "b"]));
     assert_eq!(run_value(src, "b"), strings(&["hi!", "there!"]));
     assert_eq!(
@@ -192,12 +187,9 @@ fn closure_params_infer_from_typed_params_and_locals() {
 #[test]
 fn text_conversions_follow_their_contract() {
     let src = "import str { to_string, parse_int, parse_float }\nlet a = to_string(42) + \"/\" + to_string(true) + \"/\" + to_string(\"x\")\nlet b = parse_int(\"-17\")\nlet c = parse_int(\" 3\")\nlet d = parse_int(\"99999999999999999999\")\nlet e = parse_float(\"2.5e1\")\nlet f = parse_float(\"NaN\")\n";
-    let ok = |v| RuntimeValue::Result(Ok(Box::new(v)));
-    let is_err = |v: RuntimeValue| matches!(v, RuntimeValue::Result(Err(_)));
-    assert_eq!(
-        run_value(src, "a"),
-        RuntimeValue::String("42/true/x".into())
-    );
+    let ok = |v| RuntimeValue::Ok(Box::new(v));
+    let is_err = |v: RuntimeValue| matches!(v, RuntimeValue::Err(_));
+    assert_eq!(run_value(src, "a"), RuntimeValue::string("42/true/x"));
     assert_eq!(run_value(src, "b"), ok(RuntimeValue::int_i64(-17)));
     assert!(is_err(run_value(src, "c")), "no implicit trimming");
     assert!(is_err(run_value(src, "d")), "out of Int64 range");
@@ -274,21 +266,9 @@ fn trailing_if_else_is_the_function_value() {
         let compiled = flux_cli::pipeline::compile_with_mode(source_from("<tail-if>", src), mode)
             .unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics.errors));
         let get = |name| compiled.executor.get_value(name);
-        assert_eq!(
-            get("a"),
-            Some(RuntimeValue::String("zero".into())),
-            "{mode:?}"
-        );
-        assert_eq!(
-            get("b"),
-            Some(RuntimeValue::String("big".into())),
-            "{mode:?}"
-        );
-        assert_eq!(
-            get("c"),
-            Some(RuntimeValue::String("small".into())),
-            "{mode:?}"
-        );
+        assert_eq!(get("a"), Some(RuntimeValue::string("zero")), "{mode:?}");
+        assert_eq!(get("b"), Some(RuntimeValue::string("big")), "{mode:?}");
+        assert_eq!(get("c"), Some(RuntimeValue::string("small")), "{mode:?}");
         assert_eq!(get("d"), Some(RuntimeValue::int_i64(7)), "{mode:?}");
         assert_eq!(get("e"), Some(RuntimeValue::int_i64(3)), "{mode:?}");
     }
@@ -393,11 +373,11 @@ fn option_and_result_constructors_take_their_type_from_context() {
         assert_eq!(get("b"), RuntimeValue::Option(None), "{mode:?}");
         assert_eq!(
             get("c"),
-            RuntimeValue::Result(Ok(Box::new(RuntimeValue::int_i64(4))))
+            RuntimeValue::Ok(Box::new(RuntimeValue::int_i64(4)))
         );
         assert_eq!(
             get("d"),
-            RuntimeValue::Result(Err(Box::new(RuntimeValue::String("negative".into()))))
+            RuntimeValue::Err(Box::new(RuntimeValue::string("negative")))
         );
         assert_eq!(get("e"), some(RuntimeValue::int_i64(24)), "{mode:?}");
         assert_eq!(get("f"), RuntimeValue::int_i64(0), "{mode:?}");
@@ -406,7 +386,7 @@ fn option_and_result_constructors_take_their_type_from_context() {
         assert_eq!(get("nothing"), RuntimeValue::Option(None), "{mode:?}");
         assert_eq!(
             get("good"),
-            RuntimeValue::Result(Ok(Box::new(RuntimeValue::int_i64(42))))
+            RuntimeValue::Ok(Box::new(RuntimeValue::int_i64(42)))
         );
     }
 }
@@ -445,7 +425,7 @@ fn get_returns_some_in_bounds_and_none_otherwise() {
             .unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics.errors));
         let get = |name| compiled.executor.get_value(name).expect(name);
         let some = |v| RuntimeValue::Option(Some(Box::new(v)));
-        assert_eq!(get("a"), some(RuntimeValue::String("b".into())), "{mode:?}");
+        assert_eq!(get("a"), some(RuntimeValue::string("b")), "{mode:?}");
         assert_eq!(get("b"), RuntimeValue::Option(None), "{mode:?}");
         assert_eq!(
             get("c"),
@@ -453,7 +433,7 @@ fn get_returns_some_in_bounds_and_none_otherwise() {
             "negative index, {mode:?}"
         );
         assert_eq!(get("d"), some(RuntimeValue::int_i64(10)), "{mode:?}");
-        assert_eq!(get("e"), RuntimeValue::String("c".into()), "{mode:?}");
+        assert_eq!(get("e"), RuntimeValue::string("c"), "{mode:?}");
         assert_eq!(get("f"), RuntimeValue::Option(None), "{mode:?}");
     }
 }
@@ -497,11 +477,7 @@ fn floats_always_display_a_decimal_point() {
         ("e", "3"),
         ("f", "-0.0"),
     ] {
-        assert_eq!(
-            run_value(src, name),
-            RuntimeValue::String(want.into()),
-            "{name}"
-        );
+        assert_eq!(run_value(src, name), RuntimeValue::string(want), "{name}");
     }
 }
 
@@ -515,7 +491,7 @@ fn literal_match_patterns_compare_with_equality() {
         let compiled = flux_cli::pipeline::compile_with_mode(source_from("<lit>", src), mode)
             .unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics.errors));
         let get = |name| compiled.executor.get_value(name).expect(name);
-        let s = |v: &str| RuntimeValue::String(v.into());
+        let s = |v: &str| RuntimeValue::string(v);
         assert_eq!(get("a"), s("zero"), "{mode:?}");
         assert_eq!(get("b"), s("minus one"), "{mode:?}");
         assert_eq!(get("c"), s("big"), "{mode:?}");
@@ -847,7 +823,7 @@ let a = \"n={n}\"\nlet b = \"x={p.x} name={p.name}\"\nlet c = \"sum={n + 1}, hal
         ] {
             assert_eq!(
                 compiled.executor.get_value(name),
-                Some(RuntimeValue::String(want.into())),
+                Some(RuntimeValue::string(want)),
                 "{name} {mode:?}"
             );
         }
@@ -1035,10 +1011,7 @@ fn str_chars_splits_into_characters() {
     assert_eq!(
         compiled.executor.get_value("a"),
         Some(RuntimeValue::array(
-            chars
-                .iter()
-                .map(|c| RuntimeValue::String((*c).into()))
-                .collect()
+            chars.iter().map(|c| RuntimeValue::string(*c)).collect()
         ))
     );
     assert_eq!(
@@ -1072,7 +1045,7 @@ let a = sum(range(1000))\nlet b = grid()\nlet c = last([\"a\", \"b\", \"c\"])\n"
         );
         assert_eq!(
             compiled.executor.get_value("c"),
-            Some(RuntimeValue::String("c".into())),
+            Some(RuntimeValue::string("c")),
             "{mode:?}"
         );
         if let Some(stats) = compiled.executor.jit_stats() {
@@ -1246,7 +1219,7 @@ let same = set(set(map_new(), 1, 2), 3, 4) == set(set(map_new(), 3, 4), 1, 2)\n"
         let compiled = flux_cli::pipeline::compile_with_mode(source_from("<map>", src), mode)
             .unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics.errors));
         let get = |name: &str| compiled.executor.get_value(name);
-        let s = |v: &str| Some(RuntimeValue::String(v.into()));
+        let s = |v: &str| Some(RuntimeValue::string(v));
         let i = |v: i64| Some(RuntimeValue::int_i64(v));
         assert_eq!(
             get("shown"),
@@ -1261,7 +1234,7 @@ let same = set(set(map_new(), 1, 2), 3, 4) == set(set(map_new(), 3, 4), 1, 2)\n"
             Some(RuntimeValue::array(
                 ["a", "b", "c"]
                     .iter()
-                    .map(|k| RuntimeValue::String((*k).into()))
+                    .map(|k| RuntimeValue::string(*k))
                     .collect()
             )),
             "{mode:?}"
@@ -1327,14 +1300,14 @@ let a = arrays()\nlet b = maps()\nlet c = fill(100000)\n";
             .unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics.errors));
         assert_eq!(
             compiled.executor.get_value("a"),
-            Some(RuntimeValue::String(
-                "[10, 2, 15] [1, 2, 3] [[0, 0], [7, 0]]".into()
+            Some(RuntimeValue::string(
+                "[10, 2, 15] [1, 2, 3] [[0, 0], [7, 0]]"
             )),
             "{mode:?}"
         );
         assert_eq!(
             compiled.executor.get_value("b"),
-            Some(RuntimeValue::String("{\"a\": [2, 3], \"b\": []}".into())),
+            Some(RuntimeValue::string("{\"a\": [2, 3], \"b\": []}")),
             "{mode:?}"
         );
         assert_eq!(

@@ -132,7 +132,7 @@ fn jit_parity_string_concat() {
     let _guard = jit_test_lock();
     assert_parity_values(
         "ok/stdlib/string_concat.fl",
-        &[("msg", RuntimeValue::String("Hello World".into()))],
+        &[("msg", RuntimeValue::string("Hello World"))],
     );
     let (path, contents) = read_program("ok/stdlib/string_concat.fl");
     let jit = compile_with_mode(source_from(path, contents), ExecutionMode::Jit).unwrap();
@@ -645,7 +645,7 @@ fn jit_parity_structs_and_struct_variant_fields() {
     let tagged = RuntimeValue::user_struct(
         "Tagged",
         [
-            ("name".to_string(), RuntimeValue::String("t".into())),
+            ("name".to_string(), RuntimeValue::string("t")),
             ("p".into(), point(3, 6)),
             (
                 "xs".to_string(),
@@ -694,6 +694,6 @@ fn jit_parity_structs_and_struct_variant_fields() {
     assert_eq!(results[0][2], Ok(point(2, 4)));
     assert_eq!(results[0][3], Ok(RuntimeValue::Bool(true)));
     assert_eq!(results[0][4], Ok(RuntimeValue::Bool(false)));
-    assert_eq!(results[0][5], Ok(RuntimeValue::String("t:3:8".into())));
+    assert_eq!(results[0][5], Ok(RuntimeValue::string("t:3:8")));
     assert_eq!(results[0][6], Ok(RuntimeValue::int_i64(5)));
 }

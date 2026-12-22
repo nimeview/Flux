@@ -6,6 +6,8 @@
 //! value as it was. For `part op= v` the caller reads the old part with
 //! [`get`] before evaluating `v`, then stores the combined value.
 
+use std::collections::btree_map::Entry;
+
 use flux_ir::PlaceOp;
 use flux_value::{ArithError, MapKey, NumOp};
 
@@ -66,12 +68,16 @@ pub(super) fn update(
             let key = MapKey::of(index).ok_or(ArithError::KeyNotFound)?;
             // `m[k] = v` adds `k`; anything deeper needs it to be there.
             if rest.is_empty() {
-                if !entries.contains_key(&key)
-                    && entries.len() as u64 >= flux_value::MAX_COLLECTION_LEN
-                {
-                    return Err(ArithError::AllocationLimit);
+                let full = entries.len() as u64 >= flux_value::MAX_COLLECTION_LEN;
+                match std::sync::Arc::make_mut(entries).entry(key) {
+                    Entry::Occupied(mut entry) => {
+                        entry.insert((index.clone(), value));
+                    }
+                    Entry::Vacant(_) if full => return Err(ArithError::AllocationLimit),
+                    Entry::Vacant(entry) => {
+                        entry.insert((index.clone(), value));
+                    }
                 }
-                std::sync::Arc::make_mut(entries).insert(key, (index.clone(), value));
                 return Ok(());
             }
             if !entries.contains_key(&key) {

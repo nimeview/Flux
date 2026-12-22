@@ -23,7 +23,7 @@ fn value_tagged_roundtrip_primitives() {
         Value::int_i64(42),
         Value::float_f64(1.5),
         Value::Bool(true),
-        Value::String("hello".into()),
+        Value::string("hello"),
         Value::Unit,
     ];
     for v in cases {

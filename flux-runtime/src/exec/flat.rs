@@ -11,8 +11,8 @@
 
 use std::sync::Arc;
 
-use flux_ir::flat::{self, Bits, Cmp, FlatFn, Op, Shape, Step, Wrap};
-use flux_value::{same_name, ArithError, BitOp, FloatWidth, IntWidth, Name, NumOp};
+use flux_ir::flat::{self, Bits, Cmp, FlatFn, Op, Shape, Step, Variant, Wrap};
+use flux_value::{ArithError, BitOp, Fields, FloatWidth, IntWidth, Name, NumOp, Payload};
 
 use super::place::{self, Key};
 use super::values::{
@@ -39,9 +39,11 @@ pub fn set_flat_enabled(on: bool) {
 /// A program's flat code, with what its instructions refer to by number.
 pub(super) struct FlatCode {
     fns: Vec<Option<FlatFn>>,
+    /// Per function and name in it: the library function, if called directly.
+    library: Vec<Vec<Option<flux_std::Direct>>>,
     consts: Vec<RuntimeValue>,
     shapes: Vec<Shape>,
-    variants: Vec<(Name, Name)>,
+    variants: Vec<Variant>,
     /// Per variant: its value without a payload, made once.
     units: Vec<RuntimeValue>,
     /// Every function, for calls to those without flat code.
@@ -58,6 +60,7 @@ impl FlatCode {
     ) -> Self {
         let mut code = Self {
             fns: program.functions.iter().map(|_| None).collect(),
+            library: Vec::new(),
             consts: Vec::new(),
             shapes: Vec::new(),
             variants: Vec::new(),
@@ -80,12 +83,19 @@ impl FlatCode {
                 checked.is_ok().then(|| f.clone())
             })
             .collect();
+        let names = |f: &Option<FlatFn>| {
+            f.iter()
+                .flat_map(|f| &f.names)
+                .map(|n| flux_std::direct(n))
+                .collect()
+        };
+        code.library = code.fns.iter().map(names).collect();
         code.consts = flat.consts.iter().map(to_runtime).collect();
         code.shapes = flat.shapes;
         code.units = flat
             .variants
             .iter()
-            .map(|(ty, variant)| RuntimeValue::user_enum(ty.clone(), variant.clone(), None))
+            .map(|v| RuntimeValue::user_enum(v.type_name, v.name, Payload::None))
             .collect();
         code.variants = flat.variants;
         code
@@ -166,11 +176,28 @@ fn is_plain(v: &RuntimeValue) -> bool {
     )
 }
 
+/// Drops what a register held.
+#[cold]
+#[inline(never)]
+fn release(v: &mut RuntimeValue) {
+    *v = RuntimeValue::Unit;
+}
+
+#[inline(always)]
+fn copy(v: &RuntimeValue) -> RuntimeValue {
+    if is_plain(v) {
+        // SAFETY: a plain value owns nothing, so its bytes are a copy of it.
+        unsafe { std::ptr::read(v) }
+    } else {
+        v.clone()
+    }
+}
+
 /// The cases the loop does not handle itself, as the VM computes them.
 #[inline(never)]
 fn arith(op: NumOp, a: &RuntimeValue, b: &RuntimeValue) -> Result<RuntimeValue, ArithError> {
     if let (NumOp::Add, RuntimeValue::String(a), RuntimeValue::String(b)) = (op, a, b) {
-        return Ok(RuntimeValue::String(flux_value::concat_strings(a, b)?));
+        return Ok(RuntimeValue::string(flux_value::concat_strings(a, b)?));
     }
     flux_value::binary(op, a, b)
 }
@@ -205,14 +232,8 @@ fn compare(c: Cmp, a: &RuntimeValue, b: &RuntimeValue) -> bool {
 /// it can move out one by one.
 fn loop_items(items: RuntimeValue) -> RuntimeValue {
     match items {
-        RuntimeValue::Array(mut items) => {
-            // Copying numbers out of a shared array is the same and cheaper.
-            if items.first().is_none_or(is_plain) || Arc::get_mut(&mut items).is_some() {
-                RuntimeValue::Array(items)
-            } else {
-                RuntimeValue::array(items.to_vec())
-            }
-        }
+        // Shared with the variable it came from: a change to that one copies.
+        RuntimeValue::Array(_) => items,
         // A map gives `(key, value)` tuples in key order.
         RuntimeValue::Map(entries) => RuntimeValue::array(
             entries
@@ -238,13 +259,15 @@ fn next_item(items: &mut RuntimeValue, at: usize) -> Option<RuntimeValue> {
     })
 }
 
-fn field(v: &RuntimeValue, name: &Name) -> RuntimeValue {
+/// Field `name` of a struct.
+#[inline(always)]
+fn field(v: &RuntimeValue, (name, hint): (Name, usize)) -> &RuntimeValue {
     let found = match v {
-        RuntimeValue::UserStruct(s) => s.fields.named(name).cloned(),
+        RuntimeValue::UserStruct(s) => s.fields.named(name, hint),
         _ => None,
     };
     debug_assert!(found.is_some(), "no field `{name}` in {v:?}");
-    found.unwrap_or(RuntimeValue::Unit)
+    found.unwrap_or(&RuntimeValue::Unit)
 }
 
 /// `a + b` where nothing else needs `a`: a string grows in place, so that
@@ -261,98 +284,110 @@ fn append(a: &mut RuntimeValue, b: &RuntimeValue) -> Result<(), ArithError> {
     Ok(())
 }
 
-/// The struct of `shape`, taking its values out of `values`.
-#[inline(never)]
-fn new_struct(shape: &Shape, values: &mut [RuntimeValue]) -> RuntimeValue {
-    let fields = shape.fields.iter().map(|(name, at)| {
-        let v = &mut values[usize::from(*at)];
-        (name.clone(), std::mem::replace(v, RuntimeValue::Unit))
-    });
-    RuntimeValue::user_struct(
-        shape.type_name.clone(),
-        flux_value::Fields::from_sorted(fields),
-    )
+/// The fields of `shape`, taking their values out of `values`.
+#[inline]
+fn new_fields(shape: &Shape, values: &mut [RuntimeValue]) -> Fields {
+    let mut take = |at: &u16| std::mem::replace(&mut values[usize::from(*at)], RuntimeValue::Unit);
+    match *shape.order {
+        [a, b] => Fields::two(shape.names, take(&a), take(&b)),
+        _ => Fields::new(shape.names, shape.order.iter().map(take)),
+    }
 }
 
 #[inline(never)]
-fn new_enum((ty, variant): &(Name, Name), payload: RuntimeValue) -> RuntimeValue {
-    RuntimeValue::user_enum(ty.clone(), variant.clone(), Some(payload))
+fn new_struct(shape: &Shape, values: &mut [RuntimeValue]) -> RuntimeValue {
+    RuntimeValue::user_struct(shape.type_name, new_fields(shape, values))
+}
+
+#[inline(never)]
+fn new_enum(variant: Variant, payload: Payload) -> RuntimeValue {
+    RuntimeValue::user_enum(variant.type_name, variant.name, payload)
 }
 
 #[inline]
 fn is_variant(v: &RuntimeValue, name: &Name) -> bool {
     match v {
-        RuntimeValue::UserEnum(e) => same_name(&e.variant, name),
+        RuntimeValue::UserEnum(e) => e.variant == *name,
         other => variant_tag_eq(Some(other), name),
     }
 }
 
 /// Field `name` of what a variant carries.
 #[inline(never)]
-fn payload_field(v: &RuntimeValue, name: &Name) -> RuntimeValue {
+fn payload_field(v: &RuntimeValue, (name, hint): (Name, usize)) -> RuntimeValue {
     if let RuntimeValue::UserEnum(e) = v {
-        if let Some(RuntimeValue::UserStruct(s)) = &e.payload {
-            if let Some(v) = s.fields.named(name) {
+        if let Payload::Fields(fields) = &e.payload {
+            if let Some(v) = fields.named(name, hint) {
                 return v.clone();
             }
         }
     }
-    extract_variant_payload(Some(v), Some(name))
+    extract_variant_payload(Some(v), Some(&name))
 }
 
-/// Replaces the part of `root` that `steps` reach through `keys`. Arrays and
-/// structs are followed here; from anything else on, `place::update` decides.
-fn set_place(
-    root: &mut RuntimeValue,
+/// The part of `root` that `steps` reach through `keys`, ready to be
+/// changed; `None` if something other than arrays and structs is on the way.
+fn find_place<'a>(
+    root: &'a mut RuntimeValue,
     steps: &[Step],
     mut keys: &[RuntimeValue],
-    value: RuntimeValue,
-    names: &[Name],
-) -> Result<(), ArithError> {
+    f: &FlatFn,
+) -> Result<Option<&'a mut RuntimeValue>, ArithError> {
     let mut part = root;
-    for (at, step) in steps.iter().enumerate() {
-        let known = match (step, &*part) {
-            (Step::Index, RuntimeValue::Array(_)) => true,
-            (Step::Field(f), RuntimeValue::UserStruct(s)) => {
-                s.fields.named(&names[usize::from(*f)]).is_some()
-            }
-            _ => false,
-        };
-        if !known {
-            let mut keys = keys.iter();
-            let path: Vec<Key<'_>> = steps[at..]
-                .iter()
-                .filter_map(|step| {
-                    Some(match step {
-                        Step::Index => Key::Index(keys.next()?.clone()),
-                        Step::Field(f) => Key::Field(&names[usize::from(*f)]),
-                    })
-                })
-                .collect();
-            return place::update(part, &path, value);
-        }
+    for step in steps {
         part = match (step, part) {
-            (Step::Field(f), RuntimeValue::UserStruct(s)) => Arc::make_mut(s)
-                .fields
-                .named_mut(&names[usize::from(*f)])
-                .ok_or(ArithError::KeyNotFound)?,
+            (Step::Field(n), RuntimeValue::UserStruct(s)) => {
+                let n = usize::from(*n);
+                let names = s.fields.names();
+                let Some(at) = names.position(f.names[n], usize::from(f.hints[n])) else {
+                    return Ok(None);
+                };
+                Arc::make_mut(s)
+                    .fields
+                    .at_mut(at)
+                    .ok_or(ArithError::Internal)?
+            }
             (Step::Index, RuntimeValue::Array(items)) => {
                 let Some((key, rest)) = keys.split_first() else {
                     return Err(ArithError::Internal);
                 };
                 keys = rest;
-                let i = key
-                    .as_int()
-                    .and_then(|i| usize::try_from(i).ok())
-                    .filter(|&i| i < items.len())
+                let at = match key {
+                    &int64!(at) => Some(at as i64),
+                    key => key.as_int(),
+                };
+                let at = at
+                    .and_then(|at| usize::try_from(at).ok())
+                    .filter(|&at| at < items.len())
                     .ok_or(ArithError::IndexOutOfBounds)?;
-                &mut Arc::make_mut(items)[i]
+                &mut Arc::make_mut(items)[at]
             }
-            _ => return Err(ArithError::Internal),
+            _ => return Ok(None),
         };
     }
-    *part = value;
-    Ok(())
+    Ok(Some(part))
+}
+
+/// Replaces a part [`find_place`] does not reach, as the other VM does.
+#[inline(never)]
+fn set_place(
+    root: &mut RuntimeValue,
+    steps: &[Step],
+    keys: &[RuntimeValue],
+    value: RuntimeValue,
+    f: &FlatFn,
+) -> Result<(), ArithError> {
+    let mut keys = keys.iter();
+    let path: Vec<Key<'_>> = steps
+        .iter()
+        .filter_map(|step| {
+            Some(match step {
+                Step::Index => Key::Index(keys.next()?.clone()),
+                Step::Field(n) => Key::Field(&f.names[usize::from(*n)]),
+            })
+        })
+        .collect();
+    place::update(root, &path, value)
 }
 
 impl Executor {
@@ -396,7 +431,8 @@ impl Executor {
         // The frame's first register. Derived again whenever `regs` may have
         // moved; between those points nothing else touches `regs`.
         let mut frame = regs.as_mut_ptr();
-        let mut pc = 0usize;
+        // The next instruction.
+        let mut ip = f.code.as_ptr();
 
         // SAFETY (both): `verify` bounds every register by `f.regs` and every
         // jump by `f.code`, the last instruction does not fall through, and
@@ -407,10 +443,93 @@ impl Executor {
             };
         }
         // Two reads may name one register, so a read borrows it shared.
+        // Writes a register. What it held is dropped first, out of the way:
+        // nearly always there is nothing to drop.
+        macro_rules! put {
+            ($r:expr, $v:expr) => {{
+                let v = $v;
+                let slot: *mut RuntimeValue = &mut r!($r);
+                // SAFETY: `slot` is valid; a plain value needs no drop, so
+                // overwriting it without one is the same assignment.
+                unsafe {
+                    if !is_plain(&*slot) {
+                        release(&mut *slot);
+                    }
+                    slot.write(v);
+                }
+            }};
+        }
+        // Numbers go straight into the register, and are read and copied
+        // field by field. A value put together elsewhere and then moved
+        // whole is stored in two pieces and loaded in one, which makes the
+        // processor wait for the stores: that took half the running time.
+        macro_rules! put_with {
+            ($r:expr, $n:expr, $make:expr) => {{
+                let n = $n;
+                let slot: *mut RuntimeValue = &mut r!($r);
+                // SAFETY: as in `put`.
+                unsafe {
+                    if !is_plain(&*slot) {
+                        release(&mut *slot);
+                    }
+                    slot.write($make(n));
+                }
+            }};
+        }
+        macro_rules! put_int {
+            ($r:expr, $n:expr) => {
+                put_with!($r, $n, int)
+            };
+        }
+        macro_rules! put_float {
+            ($r:expr, $n:expr) => {
+                put_with!($r, $n, float)
+            };
+        }
+        // Writes a copy of the value behind a reference.
+        macro_rules! put_copy {
+            ($r:expr, $v:expr) => {
+                match $v {
+                    &int64!(n) => put_int!($r, n as i64),
+                    &float64!(n) => put_float!($r, f64::from_bits(n)),
+                    v => put!($r, copy(v)),
+                }
+            };
+        }
+        // Stores the value of a register into a part of another value.
+        macro_rules! store {
+            ($part:expr, $v:expr) => {
+                match &at!($v) {
+                    &int64!(n) => *$part = int(n as i64),
+                    &float64!(n) => *$part = float(f64::from_bits(n)),
+                    _ => *$part = value!($v),
+                }
+            };
+        }
+        macro_rules! jump {
+            ($t:expr) => {
+                // SAFETY: `verify` bounds every jump by `f.code`; a caller's
+                // `pc` came from its own code.
+                ip = unsafe { f.code.as_ptr().add($t as usize) }
+            };
+        }
+        macro_rules! pc {
+            () => {
+                // SAFETY: `ip` points into `f.code`, or one past its end.
+                unsafe { ip.offset_from(f.code.as_ptr()) as usize }
+            };
+        }
         macro_rules! at {
             ($r:expr) => {
                 *unsafe { &*frame.add(usize::from($r)) }
             };
+        }
+        // A field's name, with where it probably is.
+        macro_rules! name {
+            ($n:expr) => {{
+                let n = usize::from($n);
+                (f.names[n], usize::from(f.hints[n]))
+            }};
         }
         macro_rules! span {
             ($a:expr, $n:expr) => {
@@ -418,9 +537,15 @@ impl Executor {
             };
         }
         macro_rules! take {
-            ($r:expr) => {
-                std::mem::replace(&mut r!($r), RuntimeValue::Unit)
-            };
+            ($r:expr) => {{
+                let slot: *mut RuntimeValue = &mut r!($r);
+                // SAFETY: `slot` is valid, and its value moves out once.
+                unsafe {
+                    let v = slot.read();
+                    slot.write(RuntimeValue::Unit);
+                    v
+                }
+            }};
         }
         // A temporary is moved out, a local copied.
         macro_rules! value {
@@ -428,7 +553,7 @@ impl Executor {
                 if $r >= f.locals {
                     take!($r)
                 } else {
-                    at!($r).clone()
+                    copy(&at!($r))
                 }
             };
         }
@@ -436,7 +561,7 @@ impl Executor {
         macro_rules! release {
             ($r:expr) => {
                 if $r >= f.locals && !is_plain(&at!($r)) {
-                    r!($r) = RuntimeValue::Unit;
+                    put!($r, RuntimeValue::Unit);
                 }
             };
         }
@@ -447,10 +572,36 @@ impl Executor {
                 break;
             }};
         }
+        // Goes back to the caller with `$value`, or out with it.
+        macro_rules! leave {
+            ($value:expr, $make:expr, $put:ident) => {{
+                let value = $value;
+                for &reg in &f.release {
+                    if !is_plain(&at!(reg)) {
+                        release(&mut r!(reg));
+                    }
+                }
+                let Some(caller) = frames.pop() else {
+                    return $make(value);
+                };
+                self.call_depth -= 1;
+                function = caller.function as usize;
+                base = caller.base as usize;
+                let Some(back) = code.fns[function].as_ref() else {
+                    return $make(value);
+                };
+                f = back;
+                jump!(caller.pc);
+                // SAFETY: the caller's frame fitted when it was entered, and
+                // `regs` never shrinks while code runs.
+                frame = unsafe { regs.as_mut_ptr().add(base) };
+                $put!(caller.d, value)
+            }};
+        }
         macro_rules! set {
             ($d:expr, $result:expr) => {
                 match $result {
-                    Ok(v) => r!($d) = v,
+                    Ok(v) => put!($d, v),
                     Err(e) => fail!(e),
                 }
             };
@@ -459,12 +610,12 @@ impl Executor {
             ($op:ident, $d:expr, $a:expr, $b:expr, $checked:ident, $float:tt) => {
                 match (&at!($a), &at!($b)) {
                     (&int64!(x), &int64!(y)) => match (x as i64).$checked(y as i64) {
-                        Some(n) => r!($d) = int(n),
+                        Some(n) => put_int!($d, n),
                         // Also a zero divisor: the shared rules tell them apart.
                         None => set!($d, flux_value::binary_i64(NumOp::$op, x as i64, y as i64)),
                     },
                     (&float64!(x), &float64!(y)) => {
-                        r!($d) = float(f64::from_bits(x) $float f64::from_bits(y))
+                        put_float!($d, f64::from_bits(x) $float f64::from_bits(y))
                     }
                     (a, b) => {
                         let result = arith(NumOp::$op, a, b);
@@ -500,20 +651,22 @@ impl Executor {
 
         loop {
             // SAFETY: see above.
-            let op = unsafe { *f.code.get_unchecked(pc) };
-            pc += 1;
-            match op {
+            let op = unsafe { &*ip };
+            // At most one past the end.
+            ip = unsafe { ip.add(1) };
+            // Through the reference: each arm loads the operands it has, and
+            // the registers stay free for `ip` and `frame`.
+            match *op {
                 Op::Copy { d, a } => {
-                    let v = at!(a).clone();
-                    r!(d) = v;
+                    put_copy!(d, &at!(a))
                 }
-                Op::Take { d, a } => {
-                    let v = take!(a);
-                    r!(d) = v;
-                }
+                Op::Take { d, a } => match &at!(a) {
+                    v if is_plain(v) => put_copy!(d, v),
+                    _ => put!(d, take!(a)),
+                },
                 Op::Drop { a, n } => span!(a, usize::from(n)).fill(RuntimeValue::Unit),
-                Op::Small { d, k } => r!(d) = int(i64::from(k)),
-                Op::Const { d, k } => r!(d) = code.consts[usize::from(k)].clone(),
+                Op::Small { d, k } => put_int!(d, i64::from(k)),
+                Op::Const { d, k } => put!(d, code.consts[usize::from(k)].clone()),
 
                 Op::Add { d, a, b } => match (&at!(a), &at!(b)) {
                     // Only a string's owner may be written: a temporary, or
@@ -527,7 +680,7 @@ impl Executor {
                         release!(b);
                         if a != d {
                             let v = take!(a);
-                            r!(d) = v;
+                            put!(d, v);
                         }
                     }
                     _ => arith!(Add, d, a, b, checked_add, +),
@@ -538,25 +691,25 @@ impl Executor {
                 Op::Rem { d, a, b } => arith!(Rem, d, a, b, checked_rem, %),
                 Op::AddSmall { d, a, k } => match &at!(a) {
                     &int64!(x) => match (x as i64).checked_add(i64::from(k)) {
-                        Some(n) => r!(d) = int(n),
+                        Some(n) => put_int!(d, n),
                         None => fail!(ArithError::Overflow),
                     },
                     a => set!(d, arith(NumOp::Add, a, &int(i64::from(k)))),
                 },
                 Op::SubSmall { d, a, k } => match &at!(a) {
                     &int64!(x) => match (x as i64).checked_sub(i64::from(k)) {
-                        Some(n) => r!(d) = int(n),
+                        Some(n) => put_int!(d, n),
                         None => fail!(ArithError::Overflow),
                     },
                     a => set!(d, arith(NumOp::Sub, a, &int(i64::from(k)))),
                 },
                 Op::Neg { d, a } => match &at!(a) {
-                    &float64!(x) => r!(d) = float(-f64::from_bits(x)),
+                    &float64!(x) => put_float!(d, -f64::from_bits(x)),
                     a => set!(d, flux_value::negate(a)),
                 },
                 Op::Not { d, a } => {
                     let v = at!(a).as_bool().unwrap_or(false);
-                    r!(d) = RuntimeValue::Bool(!v);
+                    put!(d, RuntimeValue::Bool(!v));
                 }
                 Op::Bits { op, d, a, b } => {
                     let op = match op {
@@ -571,15 +724,15 @@ impl Executor {
                 Op::BitNot { d, a } => set!(d, flux_value::bit_not(&at!(a))),
                 Op::Compare { c, d, a, b } => {
                     let v = test!(c, a, b);
-                    r!(d) = RuntimeValue::Bool(v);
+                    put!(d, RuntimeValue::Bool(v));
                 }
                 Op::ToInt { d, a } => match &at!(a) {
-                    &int64!(x) => r!(d) = int(x as i64),
+                    &int64!(x) => put_int!(d, x as i64),
                     a => set!(d, flux_value::cast(a, "Int64")),
                 },
                 Op::ToFloat { d, a } => match &at!(a) {
-                    &int64!(x) => r!(d) = float(x as i64 as f64),
-                    &float64!(x) => r!(d) = float(f64::from_bits(x)),
+                    &int64!(x) => put_float!(d, x as i64 as f64),
+                    &float64!(x) => put_float!(d, f64::from_bits(x)),
                     a => set!(d, flux_value::cast(a, "Float64")),
                 },
                 Op::Cast { d, a, ty } => {
@@ -588,30 +741,30 @@ impl Executor {
                     set!(d, v)
                 }
 
-                Op::Jump { t } => pc = usize::from(t),
+                Op::Jump { t } => jump!(t),
                 Op::JumpIf { when, a, t } => {
                     if at!(a).as_bool().unwrap_or(false) == when {
-                        pc = usize::from(t);
+                        jump!(t);
                     }
                 }
                 Op::JumpCmp { c, a, b, t } => {
                     if test!(c, a, b) {
-                        pc = usize::from(t);
+                        jump!(t);
                     }
                 }
                 Op::JumpNot { c, a, b, t } => {
                     if !test!(c, a, b) {
-                        pc = usize::from(t);
+                        jump!(t);
                     }
                 }
                 Op::JumpCmpSmall { c, a, k, t } => {
                     if test_small!(c, a, k) {
-                        pc = usize::from(t);
+                        jump!(t);
                     }
                 }
                 Op::JumpNotSmall { c, a, k, t } => {
                     if !test_small!(c, a, k) {
-                        pc = usize::from(t);
+                        jump!(t);
                     }
                 }
 
@@ -620,21 +773,22 @@ impl Executor {
                         .iter_mut()
                         .map(|v| std::mem::replace(v, RuntimeValue::Unit))
                         .collect();
-                    r!(d) = RuntimeValue::array(items);
+                    put!(d, RuntimeValue::array(items));
                 }
                 Op::Index { d, a, i } => {
-                    let found = match (&at!(a), &at!(i)) {
-                        (RuntimeValue::Array(items), &int64!(at)) => usize::try_from(at as i64)
-                            .ok()
-                            .and_then(|at| items.get(at).cloned())
-                            .ok_or(ArithError::IndexOutOfBounds),
-                        (a, i) => index_value(a, i),
-                    };
-                    release!(i);
-                    set!(d, found)
+                    if let (RuntimeValue::Array(items), &int64!(at)) = (&at!(a), &at!(i)) {
+                        let at = usize::try_from(at as i64).ok();
+                        match at.and_then(|at| items.get(at)) {
+                            Some(v) => put_copy!(d, v),
+                            None => fail!(ArithError::IndexOutOfBounds),
+                        }
+                    } else {
+                        let found = index_value(&at!(a), &at!(i));
+                        release!(i);
+                        set!(d, found)
+                    }
                 }
                 Op::SetIndex { a, i, v } => {
-                    let v = value!(v);
                     match (&mut r!(a), &at!(i)) {
                         (RuntimeValue::Array(items), &int64!(at)) => {
                             let at = usize::try_from(at as i64)
@@ -643,9 +797,10 @@ impl Executor {
                             let Some(at) = at else {
                                 fail!(ArithError::IndexOutOfBounds)
                             };
-                            Arc::make_mut(items)[at] = v;
+                            store!(&mut Arc::make_mut(items)[at], v);
                         }
                         (root, i) => {
+                            let v = value!(v);
                             if let Err(e) = place::update(root, &[Key::Index(i.clone())], v) {
                                 fail!(e)
                             }
@@ -654,70 +809,80 @@ impl Executor {
                     release!(i);
                 }
                 Op::Push { a, v } => {
-                    let v = value!(v);
                     if let RuntimeValue::Array(items) = &mut r!(a) {
                         if items.len() as u64 >= flux_value::MAX_COLLECTION_LEN {
                             fail!(ArithError::AllocationLimit)
                         }
-                        Arc::make_mut(items).push(v);
+                        let items = Arc::make_mut(items);
+                        match at!(v) {
+                            int64!(n) => items.push(int(n as i64)),
+                            float64!(n) => items.push(float(f64::from_bits(n))),
+                            _ => items.push(value!(v)),
+                        }
                     } else {
-                        let args = [take!(a), v];
+                        let args = [take!(a), value!(v)];
                         let result = self.call_function("push", &args);
                         if self.trap.is_some() {
                             break;
                         }
-                        r!(a) = result;
+                        put!(a, result);
                     }
                 }
                 Op::Len { d, a } => {
                     if let RuntimeValue::Array(items) = &at!(a) {
                         let n = items.len() as i64;
-                        r!(d) = int(n);
+                        put_int!(d, n);
                     } else {
                         let result = self.call_function("len", span!(a, 1));
                         if self.trap.is_some() {
                             break;
                         }
-                        r!(d) = result;
+                        put!(d, result);
                     }
                 }
                 Op::Sqrt { d, a } => {
                     if let &float64!(x) = &at!(a) {
-                        r!(d) = float(f64::from_bits(x).sqrt());
+                        put_float!(d, f64::from_bits(x).sqrt());
                     } else {
                         let result = self.call_function("sqrt", span!(a, 1));
                         if self.trap.is_some() {
                             break;
                         }
-                        r!(d) = result;
+                        put!(d, result);
                     }
                 }
                 Op::Struct { d, a, s } => {
                     let shape = &code.shapes[usize::from(s)];
-                    r!(d) = new_struct(shape, span!(a, shape.fields.len()));
+                    put!(d, new_struct(shape, span!(a, shape.order.len())));
                 }
                 Op::Field { d, a, f: name } => {
-                    let v = field(&at!(a), &f.names[usize::from(name)]);
-                    r!(d) = v;
+                    put_copy!(d, field(&at!(a), name!(name)))
                 }
                 Op::IndexField { f: name, d, a, i } => {
-                    let name = &f.names[usize::from(name)];
-                    let found = match (&at!(a), &at!(i)) {
-                        (RuntimeValue::Array(items), &int64!(at)) => usize::try_from(at as i64)
-                            .ok()
-                            .and_then(|at| items.get(at))
-                            .map(|v| field(v, name))
-                            .ok_or(ArithError::IndexOutOfBounds),
-                        (a, i) => index_value(a, i).map(|v| field(&v, name)),
-                    };
-                    release!(i);
-                    set!(d, found)
+                    let name = name!(name);
+                    if let (RuntimeValue::Array(items), &int64!(at)) = (&at!(a), &at!(i)) {
+                        let at = usize::try_from(at as i64).ok();
+                        match at.and_then(|at| items.get(at)) {
+                            Some(v) => put_copy!(d, field(v, name)),
+                            None => fail!(ArithError::IndexOutOfBounds),
+                        }
+                    } else {
+                        let found = index_value(&at!(a), &at!(i));
+                        release!(i);
+                        set!(d, found.map(|v| field(&v, name).clone()))
+                    }
                 }
                 Op::SetPlace { p, a, i, v } => {
-                    let v = value!(v);
                     let place = &f.places[usize::from(p)];
                     let keys = span!(i, place.keys());
-                    let result = set_place(&mut r!(a), &place.0, keys, v, &f.names);
+                    let result = match find_place(&mut r!(a), &place.0, keys, f) {
+                        Ok(Some(part)) => {
+                            store!(part, v);
+                            Ok(())
+                        }
+                        Ok(None) => set_place(&mut r!(a), &place.0, keys, value!(v), f),
+                        Err(e) => Err(e),
+                    };
                     if i >= f.locals {
                         for key in keys.iter_mut().filter(|k| !is_plain(k)) {
                             *key = RuntimeValue::Unit;
@@ -730,51 +895,63 @@ impl Executor {
 
                 Op::Variant { d, e } => {
                     let v = code.units[usize::from(e)].clone();
-                    r!(d) = v;
+                    put!(d, v);
                 }
                 Op::Enum { d, a, e } => {
-                    let payload = value!(a);
-                    r!(d) = new_enum(&code.variants[usize::from(e)], payload);
+                    let payload = Payload::One(value!(a));
+                    put!(d, new_enum(code.variants[usize::from(e)], payload));
+                }
+                Op::EnumFields { d, a, e } => {
+                    let variant = code.variants[usize::from(e)];
+                    if let Some(shape) = variant.fields {
+                        let shape = &code.shapes[usize::from(shape)];
+                        let values = span!(a, shape.order.len());
+                        let fields = Payload::Fields(new_fields(shape, values));
+                        put!(d, new_enum(variant, fields));
+                    }
                 }
                 Op::Wrap { w, d, a } => {
                     let v = Box::new(value!(a));
-                    r!(d) = match w {
-                        Wrap::Some => RuntimeValue::Option(Some(v)),
-                        Wrap::Ok => RuntimeValue::Result(Ok(v)),
-                        Wrap::Err => RuntimeValue::Result(Err(v)),
-                    };
+                    put!(
+                        d,
+                        match w {
+                            Wrap::Some => RuntimeValue::Option(Some(v)),
+                            Wrap::Ok => RuntimeValue::Ok(v),
+                            Wrap::Err => RuntimeValue::Err(v),
+                        }
+                    );
                 }
                 Op::IsVariant { d, a, n } => {
                     let v = is_variant(&at!(a), &f.names[usize::from(n)]);
-                    r!(d) = RuntimeValue::Bool(v);
+                    put!(d, RuntimeValue::Bool(v));
                 }
                 Op::JumpVariant { when, a, n, t } => {
                     let is = is_variant(&at!(a), &f.names[usize::from(n)]);
                     release!(a);
                     if is == when {
-                        pc = usize::from(t);
+                        jump!(t);
                     }
                 }
                 Op::Payload { d, a } => {
                     let v = extract_variant_payload(Some(&at!(a)), None);
-                    r!(d) = v;
+                    put!(d, v);
                 }
                 Op::PayloadField { d, a, f: name } => {
-                    let v = payload_field(&at!(a), &f.names[usize::from(name)]);
-                    r!(d) = v;
+                    let v = payload_field(&at!(a), name!(name));
+                    put!(d, v);
                 }
                 Op::Unwrap { a, t } => match take!(a) {
-                    RuntimeValue::Result(Ok(v)) | RuntimeValue::Option(Some(v)) => {
-                        r!(a) = *v;
-                        pc = usize::from(t);
+                    RuntimeValue::Ok(v) | RuntimeValue::Option(Some(v)) => {
+                        put!(a, *v);
+                        jump!(t);
                     }
-                    failed => r!(a) = failed,
+                    failed => put!(a, failed),
                 },
 
                 Op::ForStart { a } => {
                     let items = loop_items(take!(a));
-                    r!(a) = items;
-                    r!(a + 1) = int(0);
+                    put!(a, items);
+                    put_int!(a + 1, 0);
                 }
                 Op::ForNext { d, a, t } => {
                     let at = match at!(a + 1) {
@@ -782,9 +959,9 @@ impl Executor {
                         _ => usize::MAX,
                     };
                     if let Some(item) = next_item(&mut r!(a), at) {
-                        r!(a + 1) = int(at as i64 + 1);
-                        r!(d) = item;
-                        pc = usize::from(t);
+                        put_int!(a + 1, at as i64 + 1);
+                        put!(d, item);
+                        jump!(t);
                     }
                 }
 
@@ -800,14 +977,14 @@ impl Executor {
                             self.call_depth += 1;
                             frames.push(Frame {
                                 function: function as u32,
-                                pc: pc as u32,
+                                pc: pc!() as u32,
                                 base: base as u32,
                                 d,
                             });
                             base += usize::from(a);
                             function = callee;
                             f = next;
-                            pc = 0;
+                            ip = next.code.as_ptr();
                             let need = base + usize::from(f.regs);
                             if need > regs.len() {
                                 regs.resize(need.max(regs.len() * 2), RuntimeValue::Unit);
@@ -823,7 +1000,7 @@ impl Executor {
                             if self.trap.is_some() {
                                 break;
                             }
-                            r!(d) = result;
+                            put!(d, result);
                         }
                     }
                 }
@@ -834,41 +1011,32 @@ impl Executor {
                     if self.trap.is_some() {
                         break;
                     }
-                    r!(d) = result;
+                    put!(d, result);
                 }
                 Op::Library { argc, d, a, name } => {
                     let args = span!(a, usize::from(argc));
-                    let result = self.call_library(&f.names[usize::from(name)], args);
+                    let name = usize::from(name);
+                    let direct = code.library[function][name].and_then(|call| call(args));
+                    let result = match direct {
+                        Some(value) => value,
+                        None => self.call_library(&f.names[name], args),
+                    };
                     args.fill(RuntimeValue::Unit);
                     if self.trap.is_some() {
                         break;
                     }
-                    r!(d) = result;
+                    put!(d, result);
                 }
-                Op::Return { a } => {
-                    let value = take!(a);
-                    for &reg in &f.release {
-                        r!(reg) = RuntimeValue::Unit;
-                    }
-                    let Some(caller) = frames.pop() else {
-                        return value;
-                    };
-                    self.call_depth -= 1;
-                    function = caller.function as usize;
-                    pc = caller.pc as usize;
-                    base = caller.base as usize;
-                    let Some(back) = code.fns[function].as_ref() else {
-                        return value;
-                    };
-                    f = back;
-                    // SAFETY: the caller's frame fitted when it was entered,
-                    // and `regs` never shrinks while code runs.
-                    frame = unsafe { regs.as_mut_ptr().add(base) };
-                    r!(caller.d) = value;
-                }
+                // A number is read before its register can be reused.
+                Op::Return { a } => match at!(a) {
+                    int64!(n) => leave!(n as i64, int, put_int),
+                    float64!(n) => leave!(f64::from_bits(n), float, put_float),
+                    _ => leave!(take!(a), std::convert::identity, put),
+                },
             }
         }
 
+        let mut pc = pc!();
         // A runtime error: name each frame, innermost first, as returning
         // through them one by one would.
         loop {

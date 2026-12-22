@@ -9,11 +9,11 @@ use std::path::Path;
 use flux_value::{ArithError, Value};
 
 fn ok(v: Value) -> Value {
-    Value::Result(Ok(Box::new(v)))
+    Value::Ok(Box::new(v))
 }
 
 fn err(message: String) -> Value {
-    Value::Result(Err(Box::new(Value::String(message))))
+    Value::Err(Box::new(Value::string(message)))
 }
 
 fn ok_unit_or(path: &str, result: std::io::Result<()>) -> Value {
@@ -24,14 +24,14 @@ fn ok_unit_or(path: &str, result: std::io::Result<()>) -> Value {
 }
 
 fn some_string(s: Option<&str>) -> Value {
-    Value::Option(s.map(|s| Box::new(Value::String(s.to_string()))))
+    Value::Option(s.map(|s| Box::new(Value::string(s.to_string()))))
 }
 
 /// All of stdin, until its end.
 pub fn read_stdin() -> Value {
     let mut text = String::new();
     match std::io::stdin().read_to_string(&mut text) {
-        Ok(_) => ok(Value::String(text)),
+        Ok(_) => ok(Value::string(text)),
         Err(e) => err(format!("stdin: {e}")),
     }
 }
@@ -56,7 +56,7 @@ pub fn env_var(name: &str) -> Value {
 
 pub fn current_dir() -> Value {
     match std::env::current_dir() {
-        Ok(dir) => ok(Value::String(dir.display().to_string())),
+        Ok(dir) => ok(Value::string(dir.display().to_string())),
         Err(e) => err(format!("current directory: {e}")),
     }
 }
@@ -75,7 +75,7 @@ pub fn list_dir(path: &str) -> Value {
         }
     }
     names.sort();
-    ok(Value::array(names.into_iter().map(Value::String).collect()))
+    ok(Value::array(names.into_iter().map(Value::string).collect()))
 }
 
 pub fn is_dir(path: &str) -> Value {
@@ -97,7 +97,7 @@ pub fn remove_dir(path: &str) -> Value {
 }
 
 pub fn path_join(base: &str, part: &str) -> Value {
-    Value::String(Path::new(base).join(part).display().to_string())
+    Value::string(Path::new(base).join(part).display().to_string())
 }
 
 pub fn file_name(path: &str) -> Value {
@@ -135,8 +135,8 @@ pub fn run(program: &str, args: &[Value]) -> Value {
     {
         Ok(out) => ok(Value::tuple(vec![
             Value::int_i64(i64::from(out.status.code().unwrap_or(-1))),
-            Value::String(String::from_utf8_lossy(&out.stdout).into_owned()),
-            Value::String(String::from_utf8_lossy(&out.stderr).into_owned()),
+            Value::string(String::from_utf8_lossy(&out.stdout).into_owned()),
+            Value::string(String::from_utf8_lossy(&out.stderr).into_owned()),
         ])),
         Err(e) => err(format!("{program}: {e}")),
     }

@@ -332,7 +332,7 @@ fn int(n: i64) -> RuntimeValue {
 }
 
 fn text(s: &str) -> RuntimeValue {
-    RuntimeValue::String(s.to_string())
+    RuntimeValue::string(s.to_string())
 }
 
 fn color(variant: &str, payload: Option<RuntimeValue>) -> RuntimeValue {

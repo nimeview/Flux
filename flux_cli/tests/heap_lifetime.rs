@@ -76,7 +76,7 @@ fn jit_heap_stays_bounded_over_repeated_events() {
     assert_eq!(jit.get_value("total"), Some(expected_total(2099)));
     assert_eq!(
         jit.get_value("trail"),
-        Some(RuntimeValue::String("x".repeat(2100)))
+        Some(RuntimeValue::string("x".repeat(2100)))
     );
 }
 
@@ -108,7 +108,7 @@ fn concurrent_jit_executors_do_not_disturb_each_other() {
                 }
                 assert_eq!(
                     jit.get_value("trail"),
-                    Some(RuntimeValue::String("x".repeat(500)))
+                    Some(RuntimeValue::string("x".repeat(500)))
                 );
             });
         }

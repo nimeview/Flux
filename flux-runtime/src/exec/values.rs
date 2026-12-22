@@ -2,7 +2,7 @@
 //! inspection, IR value conversions and small predicates.
 
 use flux_ir::IrValue;
-use flux_value::{ArithError, NumOp};
+use flux_value::{ArithError, NumOp, Payload};
 
 use crate::graph::RuntimeValue;
 use crate::vm::{debug_assert_vm, stack_pop};
@@ -12,8 +12,8 @@ pub(super) fn variant_tag_eq(val: Option<&RuntimeValue>, variant: &str) -> bool 
         Some(RuntimeValue::UserEnum(e)) => &*e.variant == variant,
         Some(RuntimeValue::Option(Some(_))) => variant == "Some",
         Some(RuntimeValue::Option(None)) => variant == "None",
-        Some(RuntimeValue::Result(Ok(_))) => variant == "Ok",
-        Some(RuntimeValue::Result(Err(_))) => variant == "Err",
+        Some(RuntimeValue::Ok(_)) => variant == "Ok",
+        Some(RuntimeValue::Err(_)) => variant == "Err",
         _ => false,
     }
 }
@@ -28,10 +28,15 @@ pub(super) fn extract_variant_payload(
             RuntimeValue::Unit
         }
         Some(RuntimeValue::UserEnum(e)) => {
-            let payload = &e.payload;
             if let Some(field) = field {
-                if let Some(RuntimeValue::UserStruct(s)) = payload {
-                    return match s.fields.get(field) {
+                // `Dot { x, y }` also takes apart the struct in `Dot(Point)`.
+                let fields = match &e.payload {
+                    Payload::Fields(fields) => Some(fields),
+                    Payload::One(RuntimeValue::UserStruct(s)) => Some(&s.fields),
+                    _ => None,
+                };
+                if let Some(fields) = fields {
+                    return match fields.get(field) {
                         Some(v) => v.clone(),
                         None => {
                             debug_assert_vm(
@@ -45,15 +50,18 @@ pub(super) fn extract_variant_payload(
                 debug_assert_vm(false, "VariantPayloadGet: expected struct payload");
                 RuntimeValue::Unit
             } else {
-                payload.clone().unwrap_or_else(|| {
-                    debug_assert_vm(false, "VariantPayloadGet: missing enum payload");
-                    RuntimeValue::Unit
-                })
+                match &e.payload {
+                    Payload::One(v) => v.clone(),
+                    _ => {
+                        debug_assert_vm(false, "VariantPayloadGet: missing enum payload");
+                        RuntimeValue::Unit
+                    }
+                }
             }
         }
         Some(RuntimeValue::Option(Some(inner))) => *inner.clone(),
-        Some(RuntimeValue::Result(Ok(inner))) => *inner.clone(),
-        Some(RuntimeValue::Result(Err(inner))) => *inner.clone(),
+        Some(RuntimeValue::Ok(inner)) => *inner.clone(),
+        Some(RuntimeValue::Err(inner)) => *inner.clone(),
         other => {
             debug_assert_vm(
                 false,
@@ -178,7 +186,7 @@ pub(super) fn arith_binop(stack: &mut Vec<RuntimeValue>, op: NumOp) -> Result<()
     let b = stack_pop(stack, "arithmetic rhs");
     let a = stack_pop(stack, "arithmetic lhs");
     if let (NumOp::Add, RuntimeValue::String(a), RuntimeValue::String(b)) = (op, &a, &b) {
-        stack.push(RuntimeValue::String(flux_value::concat_strings(a, b)?));
+        stack.push(RuntimeValue::string(flux_value::concat_strings(a, b)?));
         return Ok(());
     }
     stack.push(flux_value::binary(op, &a, &b)?);
@@ -195,7 +203,7 @@ pub(super) fn to_runtime(v: &IrValue) -> RuntimeValue {
             }),
         IrValue::Float(n) => RuntimeValue::float_f64(*n),
         IrValue::Bool(b) => RuntimeValue::Bool(*b),
-        IrValue::String(s) => RuntimeValue::String(s.clone()),
+        IrValue::String(s) => RuntimeValue::string(s.clone()),
         IrValue::Unit => RuntimeValue::Unit,
     }
 }

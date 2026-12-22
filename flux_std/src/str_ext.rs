@@ -29,39 +29,39 @@ pub fn ends_with(hay: &Value, needle: &Value) -> Option<Value> {
 pub fn replace(s: &Value, from: &Value, to: &Value) -> Option<Value> {
     let src = match s {
         Value::String(s) => s,
-        _ => return Some(Value::String(String::new())),
+        _ => return Some(Value::string(String::new())),
     };
     let from = match from {
         Value::String(s) => s.as_str(),
-        _ => return Some(Value::String(src.clone())),
+        _ => return Some(Value::string(src.clone())),
     };
     let to = match to {
         Value::String(s) => s.as_str(),
-        _ => return Some(Value::String(src.clone())),
+        _ => return Some(Value::string(src.clone())),
     };
-    Some(Value::String(src.replace(from, to)))
+    Some(Value::string(src.replace(from, to)))
 }
 
 pub fn to_lower(s: &Value) -> Option<Value> {
-    Some(Value::String(match s {
+    Some(Value::string(match s {
         Value::String(v) => v.to_lowercase(),
         _ => String::new(),
     }))
 }
 
 pub fn to_upper(s: &Value) -> Option<Value> {
-    Some(Value::String(match s {
+    Some(Value::string(match s {
         Value::String(v) => v.to_uppercase(),
         _ => String::new(),
     }))
 }
 
 fn ok(v: Value) -> Value {
-    Value::Result(Ok(Box::new(v)))
+    Value::Ok(Box::new(v))
 }
 
 fn err(msg: String) -> Value {
-    Value::Result(Err(Box::new(Value::String(msg))))
+    Value::Err(Box::new(Value::string(msg)))
 }
 
 /// `parse_int(s)`: an optional `+`/`-` then ASCII digits, within `Int64`.

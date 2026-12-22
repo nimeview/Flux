@@ -54,13 +54,13 @@ pub fn file_exists(path: &str) -> Value {
 }
 
 fn ok_string(s: String) -> Value {
-    Value::Result(Ok(Box::new(Value::String(s))))
+    Value::Ok(Box::new(Value::string(s)))
 }
 
 fn ok_unit() -> Value {
-    Value::Result(Ok(Box::new(Value::Unit)))
+    Value::Ok(Box::new(Value::Unit))
 }
 
 fn err_string(msg: String) -> Value {
-    Value::Result(Err(Box::new(Value::String(msg))))
+    Value::Err(Box::new(Value::string(msg)))
 }

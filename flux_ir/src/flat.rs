@@ -20,7 +20,7 @@ pub use compile::compile;
 pub use verify::verify;
 
 use crate::{IrValue, SourceLoc};
-use flux_value::Name;
+use flux_value::{Name, Names};
 
 /// A register of the running frame.
 pub type Reg = u16;
@@ -265,6 +265,12 @@ pub enum Op {
         a: Reg,
         e: u16,
     },
+    /// Struct variant `variants[e]`, its fields' values from `a` on.
+    EnumFields {
+        d: Reg,
+        a: Reg,
+        e: u16,
+    },
     /// `Some(a)`, `Ok(a)`, or `Err(a)`.
     Wrap {
         w: Wrap,
@@ -348,11 +354,21 @@ pub enum Wrap {
 }
 
 /// A struct's type and field names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Shape {
     pub type_name: Name,
-    /// By name, each with its value's place among those the code computes.
-    pub fields: Vec<(Name, u16)>,
+    pub names: Names,
+    /// Per field: its value's place among those the code computes.
+    pub order: Vec<u16>,
+}
+
+/// One variant of an enum, as an instruction builds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Variant {
+    pub type_name: Name,
+    pub name: Name,
+    /// The shape of its fields, for a struct variant.
+    pub fields: Option<u16>,
 }
 
 /// One step into a value.
@@ -384,6 +400,8 @@ pub struct FlatFn {
     pub regs: u16,
     pub code: Vec<Op>,
     pub names: Vec<Name>,
+    /// Per name: where a struct probably has the field. Only a hint.
+    pub hints: Vec<u16>,
     pub places: Vec<Place>,
     /// Per instruction: the statement it belongs to.
     pub locs: Vec<Option<SourceLoc>>,
@@ -399,8 +417,7 @@ pub struct FlatProgram {
     pub params: Vec<u16>,
     pub consts: Vec<IrValue>,
     pub shapes: Vec<Shape>,
-    /// Type and variant names.
-    pub variants: Vec<(Name, Name)>,
+    pub variants: Vec<Variant>,
 }
 
 impl Op {

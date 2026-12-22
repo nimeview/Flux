@@ -76,7 +76,7 @@ fn events_sent_from_another_thread_run_in_order() {
     let sender = compiled.executor.event_sender();
     let thread = std::thread::spawn(move || {
         for word in ["a", "b", "c"] {
-            sender.send("Say", vec![RuntimeValue::String(word.into())]);
+            sender.send("Say", vec![RuntimeValue::string(word)]);
         }
         sender.send("Quit", vec![]);
     });

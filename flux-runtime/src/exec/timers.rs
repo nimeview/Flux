@@ -123,7 +123,7 @@ impl Executor {
                 let receiver = self
                     .live
                     .member_events
-                    .contains_key(event)
+                    .contains_key(event.as_str())
                     .then_some(self.receiver)
                     .flatten();
                 let timers = &mut self.timers;
@@ -134,7 +134,7 @@ impl Executor {
                     Timer {
                         id,
                         period,
-                        event: event.clone(),
+                        event: event.to_string(),
                         values: args[2..].to_vec(),
                         receiver,
                     },

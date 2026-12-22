@@ -101,7 +101,7 @@ fn casts_are_checked() {
         Err(ArithError::CastOutOfRange)
     );
     assert_eq!(
-        cast(&Value::String("1".into()), "Int"),
+        cast(&Value::string("1"), "Int"),
         Err(ArithError::InvalidCast)
     );
 }

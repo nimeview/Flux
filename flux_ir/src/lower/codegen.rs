@@ -358,7 +358,7 @@ fn emit_expr(expr: &HirExpr, program: &HirProgram, code: &mut Vec<Inst>) {
             });
         }
         HirExpr::StructLit { name, fields, .. } => {
-            let field_names: Vec<std::sync::Arc<str>> =
+            let field_names: Vec<flux_value::Name> =
                 fields.iter().map(|(n, _)| n.as_str().into()).collect();
             for (_, expr) in fields {
                 emit_expr(expr, program, code);

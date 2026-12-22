@@ -144,6 +144,18 @@ fn checked(name: &str, args: &[Value]) -> Option<Value> {
     exact.and_then(|n| flux_value::int_from_i128(width, n))
 }
 
+/// `m.get_or(k, default)`.
+pub(crate) fn get_or(args: &[Value]) -> Option<Value> {
+    let Value::Map(entries) = args.first()? else {
+        return None;
+    };
+    let found = MapKey::of(args.get(1)?).and_then(|k| entries.get(&k));
+    Some(found.map_or_else(
+        || args.get(2).cloned().unwrap_or(Value::Unit),
+        |e| e.1.clone(),
+    ))
+}
+
 /// Runs a method-only library function that takes no function argument.
 pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
     let ok = |v: Value| Some(Ok(v));
@@ -172,13 +184,13 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
         }
         // UTF-8 text, or `Err` naming where it stops being UTF-8.
         "\0to_text" => match args.first()? {
-            Value::Bytes(b) => ok(Value::Result(match std::str::from_utf8(b) {
-                Ok(s) => Ok(Box::new(Value::String(s.to_string()))),
-                Err(e) => Err(Box::new(Value::String(format!(
+            Value::Bytes(b) => ok(match std::str::from_utf8(b) {
+                Ok(s) => Value::Ok(Box::new(Value::string(s.to_string()))),
+                Err(e) => Value::Err(Box::new(Value::string(format!(
                     "not UTF-8 text at byte {}",
                     e.valid_up_to()
                 )))),
-            })),
+            }),
             _ => None,
         },
         "\0to_bytes" => match args.first()? {
@@ -249,27 +261,18 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
             ok(Value::array(out))
         }
         "\0unwrap_or" => match args.first()? {
-            Value::Option(Some(v)) | Value::Result(Ok(v)) => ok((**v).clone()),
+            Value::Option(Some(v)) | Value::Ok(v) => ok((**v).clone()),
             _ => ok(args.get(1)?.clone()),
         },
         "\0ok_or" => match args.first()? {
-            Value::Option(Some(v)) => ok(Value::Result(Ok(v.clone()))),
-            _ => ok(Value::Result(Err(Box::new(args.get(1)?.clone())))),
+            Value::Option(Some(v)) => ok(Value::Ok(v.clone())),
+            _ => ok(Value::Err(Box::new(args.get(1)?.clone()))),
         },
         "\0is_some" => ok(Value::Bool(matches!(args.first()?, Value::Option(Some(_))))),
         "\0is_none" => ok(Value::Bool(matches!(args.first()?, Value::Option(None)))),
-        "\0is_ok" => ok(Value::Bool(matches!(args.first()?, Value::Result(Ok(_))))),
-        "\0is_err" => ok(Value::Bool(matches!(args.first()?, Value::Result(Err(_))))),
-        "\0get_or" => {
-            let Value::Map(entries) = args.first()? else {
-                return None;
-            };
-            let found = MapKey::of(args.get(1)?).and_then(|k| entries.get(&k));
-            ok(found.map_or_else(
-                || args.get(2).cloned().unwrap_or(Value::Unit),
-                |e| e.1.clone(),
-            ))
-        }
+        "\0is_ok" => ok(Value::Bool(matches!(args.first()?, Value::Ok(_)))),
+        "\0is_err" => ok(Value::Bool(matches!(args.first()?, Value::Err(_)))),
+        "\0get_or" => get_or(args).map(Ok),
         "\0entries" => {
             let Value::Map(entries) = args.first()? else {
                 return None;
@@ -293,8 +296,11 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
             if !(0 <= a && a <= b && (b as u64) <= count as u64) {
                 return Some(Err(ArithError::IndexOutOfBounds));
             }
-            ok(Value::String(
-                s.chars().skip(a as usize).take((b - a) as usize).collect(),
+            ok(Value::string(
+                s.chars()
+                    .skip(a as usize)
+                    .take((b - a) as usize)
+                    .collect::<String>(),
             ))
         }
         // `s.pad_start(width, fill)`: `fill` repeated before `s` up to
@@ -306,17 +312,17 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
             let width = int(args.get(1))?;
             let count = s.chars().count() as i64;
             if width <= count || fill.is_empty() {
-                return ok(Value::String(s.clone()));
+                return ok(Value::string(s.clone()));
             }
             let pad: String = fill
                 .chars()
                 .cycle()
                 .take((width - count) as usize)
                 .collect();
-            ok(Value::String(if name == "\0pad_start" {
+            ok(Value::string(if name == "\0pad_start" {
                 pad + s
             } else {
-                s.clone() + &pad
+                s.to_string() + &pad
             }))
         }
         // `s.split_once(sep)`: the parts before and after the first `sep`.
@@ -326,8 +332,8 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
             };
             ok(Value::Option(s.split_once(sep.as_str()).map(|(a, b)| {
                 Box::new(Value::tuple(vec![
-                    Value::String(a.to_string()),
-                    Value::String(b.to_string()),
+                    Value::string(a.to_string()),
+                    Value::string(b.to_string()),
                 ]))
             })))
         }
@@ -336,7 +342,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
                 return None;
             };
             ok(Value::array(
-                s.lines().map(|l| Value::String(l.to_string())).collect(),
+                s.lines().map(|l| Value::string(l.to_string())).collect(),
             ))
         }
         "\0words" => {
@@ -345,7 +351,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
             };
             ok(Value::array(
                 s.split_whitespace()
-                    .map(|w| Value::String(w.to_string()))
+                    .map(|w| Value::string(w.to_string()))
                     .collect(),
             ))
         }

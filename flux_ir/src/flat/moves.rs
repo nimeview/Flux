@@ -132,7 +132,12 @@ impl Op {
             Op::Array { a, n, .. } => span(a, usize::from(n)),
             Op::Struct { a, s, .. } => {
                 let fields = program.shapes.get(usize::from(s));
-                span(a, fields.map_or(0, |s| s.fields.len()));
+                span(a, fields.map_or(0, |s| s.order.len()));
+            }
+            Op::EnumFields { a, e, .. } => {
+                let v = program.variants.get(usize::from(e));
+                let fields = v.and_then(|v| program.shapes.get(usize::from(v.fields?)));
+                span(a, fields.map_or(0, |s| s.order.len()));
             }
             Op::ForStart { a } => span(a, 1),
             Op::ForNext { a, .. } => span(a, 2),
@@ -182,6 +187,7 @@ impl Op {
             | Op::Field { d, .. }
             | Op::Variant { d, .. }
             | Op::Enum { d, .. }
+            | Op::EnumFields { d, .. }
             | Op::Wrap { d, .. }
             | Op::IsVariant { d, .. }
             | Op::Payload { d, .. }

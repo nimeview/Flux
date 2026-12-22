@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 
 use crate::ops::{float_from_f64, float_to_f64, int_to_i64};
 use crate::width::{FloatWidth, IntWidth};
-use crate::Value;
+use crate::{Fields, Payload, Value};
 
 /// Binary arithmetic operator. The discriminant is part of the JIT host ABI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +366,10 @@ pub fn int_float_cmp(i: i128, f: f64) -> Option<Ordering> {
     }))
 }
 
+fn fields_equal(a: &Fields, b: &Fields) -> bool {
+    a.names() == b.names() && a.values().zip(b.values()).all(|(x, y)| values_equal(x, y))
+}
+
 /// Language equality (`==`): numeric values compare by value across widths,
 /// floats follow IEEE (`NaN != NaN`, `0.0 == -0.0`), everything else structurally.
 ///
@@ -391,20 +395,19 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
             x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| values_equal(x, y))
         }
         (Value::Option(x), Value::Option(y)) => both(x.as_deref(), y.as_deref()),
-        (Value::Result(Ok(x)), Value::Result(Ok(y)))
-        | (Value::Result(Err(x)), Value::Result(Err(y))) => values_equal(x, y),
-        (Value::Result(_), Value::Result(_)) => false,
+        (Value::Ok(x), Value::Ok(y)) | (Value::Err(x), Value::Err(y)) => values_equal(x, y),
         (Value::UserStruct(a), Value::UserStruct(b)) => crate::deep_recursion(|| {
-            a.type_name == b.type_name
-                && a.fields.len() == b.fields.len()
-                && a.fields
-                    .iter()
-                    .all(|(k, v)| b.fields.get(k).is_some_and(|w| values_equal(v, w)))
+            a.type_name == b.type_name && fields_equal(&a.fields, &b.fields)
         }),
         (Value::UserEnum(a), Value::UserEnum(b)) => crate::deep_recursion(|| {
             a.type_name == b.type_name
                 && a.variant == b.variant
-                && both(a.payload.as_ref(), b.payload.as_ref())
+                && match (&a.payload, &b.payload) {
+                    (Payload::None, Payload::None) => true,
+                    (Payload::One(x), Payload::One(y)) => values_equal(x, y),
+                    (Payload::Fields(x), Payload::Fields(y)) => fields_equal(x, y),
+                    _ => false,
+                }
         }),
         (Value::Map(x), Value::Map(y)) => {
             x.len() == y.len()
