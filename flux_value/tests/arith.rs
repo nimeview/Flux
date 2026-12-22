@@ -119,3 +119,53 @@ fn tagged_round_trip_keeps_width() {
         assert_eq!(tagged_to_value(value_to_tagged(&v)), v);
     }
 }
+
+/// `Float64` operands take a path of their own; it must give what IEEE
+/// arithmetic gives, special values included, for every operator.
+#[test]
+fn float64_arithmetic_and_order_follow_ieee() {
+    let values = [
+        0.0,
+        -0.0,
+        1.0,
+        -2.5,
+        0.1,
+        1e308,
+        -1e308,
+        f64::MIN_POSITIVE,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let bits = |v: Value| match v {
+        Value::Float {
+            width: FloatWidth::F64,
+            bits,
+        } => f64::from_bits(bits),
+        other => panic!("expected Float64, got {other:?}"),
+    };
+    for x in values {
+        for y in values {
+            let (a, b) = (Value::float_f64(x), Value::float_f64(y));
+            for (op, expected) in [
+                (NumOp::Add, x + y),
+                (NumOp::Sub, x - y),
+                (NumOp::Mul, x * y),
+                (NumOp::Div, x / y),
+                (NumOp::Rem, x % y),
+            ] {
+                let got = bits(binary(op, &a, &b).expect("floats never fail"));
+                assert!(
+                    got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan()),
+                    "{x} {op:?} {y}: got {got}, expected {expected}"
+                );
+            }
+            assert_eq!(compare(&a, &b), x.partial_cmp(&y), "{x} <=> {y}");
+            assert_eq!(values_equal(&a, &b), x == y, "{x} == {y}");
+        }
+        assert_eq!(
+            bits(negate(&Value::float_f64(x)).unwrap()).to_bits(),
+            (-x).to_bits()
+        );
+    }
+}

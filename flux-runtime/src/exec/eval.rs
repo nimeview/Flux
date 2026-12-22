@@ -12,10 +12,10 @@ use crate::vm::{
 use flux_value::NumOp;
 
 use super::values::{
-    arith_binop, cmp, display_fn_name, eq_binop, extract_variant_payload, to_runtime,
+    arith_binop, cmp, display_fn_name, eq_binop, extract_variant_payload, index_value, to_runtime,
     variant_tag_eq,
 };
-use super::{Executor, FlowControl, Locals};
+use super::{Executor, FlowControl, Function, Locals};
 
 /// A function value: a function's name, or a closure with its captures.
 struct Callback {
@@ -91,37 +91,10 @@ impl Executor {
                 Inst::Index => {
                     let index = stack_pop(stack, "Index index");
                     let base = stack_pop(stack, "Index array");
-                    if let RuntimeValue::Map(entries) = &base {
-                        let found = flux_value::MapKey::of(&index)
-                            .and_then(|key| entries.get(&key))
-                            .map(|(_, v)| v.clone());
-                        match found {
-                            Some(v) => stack.push(v),
-                            None => {
-                                self.raise(flux_value::ArithError::KeyNotFound);
-                                return RuntimeValue::Unit;
-                            }
-                        }
-                        continue;
-                    }
-                    let element = match (base, index.as_int()) {
-                        (RuntimeValue::Array(items), Some(i)) => {
-                            usize::try_from(i).ok().and_then(|i| items.get(i).cloned())
-                        }
-                        // `b[i]` on bytes is a `UInt8`.
-                        (RuntimeValue::Bytes(bytes), Some(i)) => usize::try_from(i)
-                            .ok()
-                            .and_then(|i| bytes.get(i))
-                            .map(|b| RuntimeValue::Int {
-                                width: flux_value::IntWidth::U8,
-                                bits: u64::from(*b),
-                            }),
-                        _ => None,
-                    };
-                    match element {
-                        Some(v) => stack.push(v),
-                        None => {
-                            self.raise(flux_value::ArithError::IndexOutOfBounds);
+                    match index_value(&base, &index) {
+                        Ok(v) => stack.push(v),
+                        Err(e) => {
+                            self.raise(e);
                             return RuntimeValue::Unit;
                         }
                     }
@@ -698,10 +671,10 @@ impl Executor {
         RuntimeValue::Unit
     }
 
-    fn call_user(
+    pub(super) fn call_user(
         &mut self,
         name: &str,
-        func: &std::sync::Arc<flux_ir::CompiledFunction>,
+        func: &std::sync::Arc<Function>,
         args: &[RuntimeValue],
     ) -> RuntimeValue {
         // Deep recursion is a language error, not a native stack overflow.
@@ -728,12 +701,7 @@ impl Executor {
         self.push_trace_frame(display_fn_name(name), None);
     }
 
-    fn run_user_fn(
-        &mut self,
-        name: &str,
-        func: &flux_ir::CompiledFunction,
-        args: &[RuntimeValue],
-    ) -> RuntimeValue {
+    fn run_user_fn(&mut self, name: &str, func: &Function, args: &[RuntimeValue]) -> RuntimeValue {
         // Compiled code does not report what it reads, and a derived value being
         // tracked depends on the reads of what it calls.
         // While some value is stale, compiled code could read its old slot.
@@ -749,6 +717,9 @@ impl Executor {
                 Some(Err(_)) => self.replay_on_vm(),
                 None => {}
             }
+        }
+        if self.flat.has(func.index) && args.len() == func.params.len() {
+            return self.run_flat(func.index, args);
         }
         let mut locals = self.locals_pool.pop().unwrap_or_default();
         // Parameters are slots `0..n`.

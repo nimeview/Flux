@@ -1,10 +1,11 @@
 #!/bin/bash
-# instructions retired (macOS /usr/bin/time -l), best of 3
-F="$(cd "$(dirname "$0")/../.." && pwd)/target/release/flux"
+# instructions retired (see ../measure.py), best of 3
+C="$(cd "$(dirname "$0")/.." && pwd)"
+F="$C/../target/release/flux"
 for f in "$@"; do
   best=""
   for i in 1 2 3; do
-    n=$(/usr/bin/time -l $F run --quiet --vm --no-cache $f 2>&1 >/dev/null | awk '/instructions retired/ {print $1}')
+    n=$(python3 "$C/measure.py" "$F" run --quiet --vm --no-cache "$f" 2>&1 >/dev/null | sed -n "s/.*'instructions': \([0-9]*\).*/\1/p")
     if [ -z "$best" ] || [ "$n" -lt "$best" ]; then best=$n; fi
   done
   echo "$f $best"

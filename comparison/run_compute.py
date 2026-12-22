@@ -1,10 +1,15 @@
 """Runs every compute benchmark in every language; records the best of N
-runs: wall time, CPU time, retired instructions, and peak memory (macOS
-`/usr/bin/time -l`). Every program must print the same result as Flux's.
+runs: wall time, CPU time, retired instructions, and peak memory (see
+`measure.py`). Every program must print the same result as Flux's. Languages
+that are not installed are skipped.
 
-  python3 comparison/run_compute.py [RUNS] [BENCH ...]
+  python3 comparison/run_compute.py [--out FILE] [RUNS] [BENCH ...]
+
+Without `--out` it replaces the published `results/compute.json`.
 """
-import json, os, re, subprocess, sys, time
+import json, os, shutil, sys
+
+from measure import run
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 COMPUTE = os.path.join(ROOT, "compute")
@@ -28,31 +33,31 @@ def commands(bench):
     }
 
 def measure(cmd):
-    t = time.perf_counter()
-    r = subprocess.run(["/usr/bin/time", "-l"] + cmd, capture_output=True, text=True)
-    wall = time.perf_counter() - t
-    err = r.stderr
-    num = lambda pat: int(m.group(1)) if (m := re.search(pat, err)) else None
-    real_user = re.search(r"([\d.]+) real\s+([\d.]+) user\s+([\d.]+) sys", err)
+    m = run(cmd)
     return {
-        "out": r.stdout.strip(),
-        "ok": r.returncode == 0,
-        "wall": wall,
-        "cpu": float(real_user.group(2)) + float(real_user.group(3)) if real_user else None,
-        "instructions": num(r"(\d+)\s+instructions retired"),
-        "rss": num(r"(\d+)\s+maximum resident set size"),
+        "out": m["out"].strip(),
+        "ok": m["code"] == 0,
+        **{k: m[k] for k in ("wall", "cpu", "instructions", "rss")},
     }
 
 def main():
-    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-    benches = sys.argv[2:] or BENCHES
+    args = sys.argv[1:]
     out_path = os.path.join(ROOT, "results", "compute.json")
+    if "--out" in args:
+        at = args.index("--out")
+        out_path = os.path.abspath(args[at + 1])
+        del args[at:at + 2]
+    runs = int(args[0]) if args else 3
+    benches = args[1:] or BENCHES
     results = json.load(open(out_path)) if os.path.exists(out_path) else {}
     for bench in benches:
         cmds = commands(bench)
         expected = None
         results[bench] = {}
         for lang, cmd in cmds.items():
+            if shutil.which(cmd[0]) is None:
+                print(f"{bench:14} {lang:12} skipped: {cmd[0]} not found", flush=True)
+                continue
             best = None
             for _ in range(runs):
                 m = measure(cmd)

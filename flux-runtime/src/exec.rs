@@ -9,12 +9,14 @@
 //! - [`values`] — pure value helpers (operators, conversions, predicates)
 
 mod eval;
+mod flat;
 mod live;
 mod place;
 mod stmts;
 mod timers;
 mod values;
 
+pub use flat::set_flat_enabled;
 pub use timers::{EventSender, Host, HostFn};
 
 use std::collections::{HashMap, HashSet};
@@ -42,6 +44,20 @@ fn has_loop(body: &[flux_ir::IrStmt]) -> bool {
         } => has_loop(then_body) || else_body.as_ref().is_some_and(|b| has_loop(b)),
         _ => false,
     })
+}
+
+/// A function, with its place in `program.functions`.
+pub(crate) struct Function {
+    ir: CompiledFunction,
+    index: usize,
+}
+
+impl std::ops::Deref for Function {
+    type Target = CompiledFunction;
+
+    fn deref(&self) -> &CompiledFunction {
+        &self.ir
+    }
 }
 
 /// A frame of local bindings, indexed by the slots `flux_ir::resolve_locals`
@@ -160,7 +176,11 @@ pub struct Executor {
     pub program: CompiledProgram,
     /// Shared so a call can run a body without cloning it.
     /// Looked up on every call: a fast hash, not SipHash.
-    functions: rustc_hash::FxHashMap<String, std::sync::Arc<CompiledFunction>>,
+    functions: rustc_hash::FxHashMap<String, std::sync::Arc<Function>>,
+    /// The functions that run as flat code; the VM below runs the others.
+    flat: std::sync::Arc<flat::FlatCode>,
+    /// Register stacks reused across runs of flat code.
+    flat_stacks: Vec<flat::FlatStack>,
     /// `program.nodes` index by binding name.
     node_index: HashMap<String, usize>,
     /// Each node's code, shared so a recomputation does not copy it.
@@ -247,10 +267,20 @@ impl Executor {
         flux_ir::resolve_locals(&mut program);
         validate_program(&program).map_err(ExecutorError::Invalid)?;
 
-        let functions = program
+        let by_index: Vec<_> = program
             .functions
             .iter()
-            .map(|f| (f.name.clone(), std::sync::Arc::new(f.clone())))
+            .enumerate()
+            .map(|(index, f)| {
+                std::sync::Arc::new(Function {
+                    ir: f.clone(),
+                    index,
+                })
+            })
+            .collect();
+        let functions = by_index
+            .iter()
+            .map(|f| (f.name.clone(), std::sync::Arc::clone(f)))
             .collect();
 
         let mut graph = ReactiveGraph::new();
@@ -409,11 +439,15 @@ impl Executor {
             flux_ir::graph_readers(&program, |name| graph.name_to_id.contains_key(name));
 
         let backend = ActiveBackend::from_mode(mode, &program);
+        let native = by_index.iter().map(|f| backend.compiles(&f.name)).collect();
+        let flat = flat::FlatCode::new(&program, by_index, native);
 
         let mut this = Self {
             graph,
             program,
             functions,
+            flat: std::sync::Arc::new(flat),
+            flat_stacks: Vec::new(),
             node_index,
             node_code,
             graph_readers: graph_readers.into_iter().collect(),

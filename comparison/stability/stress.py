@@ -2,9 +2,12 @@
 """Leak check: the same workloads with 1x, 2x, 4x, 8x rounds. If memory no
 longer reachable is reclaimed, peak RSS stays flat as rounds grow.
 Writes comparison/results/stability_stress.json."""
-import json, pathlib, subprocess
+import json, pathlib, sys
 
 HERE = pathlib.Path(__file__).parent
+sys.path.insert(0, str(HERE.resolve().parent))
+from measure import run
+
 FLUX = str(HERE.parents[1] / "target" / "release" / "flux")
 
 COMPONENTS = """event Tick
@@ -85,12 +88,11 @@ for name, src in [("components", COMPONENTS), ("data", DATA)]:
     for rounds in (25, 50, 100, 200):
         path = HERE / f"_stress_{name}.fl"
         path.write_text(src.replace("ROUNDS", str(rounds)))
-        p = subprocess.run(["/usr/bin/time", "-l", FLUX, "run", "--quiet", "--vm", "--no-cache", str(path)],
-                           capture_output=True, text=True)
-        rss = next(int(l.split()[0]) for l in p.stderr.splitlines() if "maximum resident" in l)
-        rows.append({"rounds": rounds, "rss_mb": rss / 1e6, "exit": p.returncode,
-                     "err": p.stderr.splitlines()[0] if p.returncode else ""})
-        print(name, rounds, f"{rss/1e6:.1f} MB", "exit", p.returncode, rows[-1]["err"][:150], flush=True)
+        m = run([FLUX, "run", "--quiet", "--vm", "--no-cache", str(path)])
+        rss = m["rss"] or 0
+        rows.append({"rounds": rounds, "rss_mb": rss / 1e6, "exit": m["code"],
+                     "err": m["err"].splitlines()[0] if m["code"] else ""})
+        print(name, rounds, f"{rss/1e6:.1f} MB", "exit", m["code"], rows[-1]["err"][:150], flush=True)
         path.unlink()
     results[name] = rows
 (HERE.parent / "results" / "stability_stress.json").write_text(json.dumps(results, indent=1))

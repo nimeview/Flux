@@ -7,7 +7,7 @@
               │                │               │             │              │              │
            pest AST        import graph     scopes/HIR    mono+check     bytecode     graph + VM
               │                │               │             │              │              │
-              └──────────────── flux_diagnostics (Span, miette E000–E035) ─────────────────┘
+              └──────────────── flux_diagnostics (Span, miette E000–E036) ─────────────────┘
                                                                                        │
                                                                                flux_jit (--jit)
 ```
@@ -39,7 +39,7 @@ parse → HIR → monomorphize → typecheck → resolve method calls → IR →
 | `flux_fmt` | Source formatter (AST → source) | `lib.rs` |
 | `flux_lsp` | LSP server (diagnostics, hover, completion, format, symbols, rename) | `server.rs`, `analysis.rs` |
 | `flux_wasm` | WASM backend (stub) | `lib.rs` |
-| `flux_diagnostics` | Spans, miette error types E000–E035 | `error.rs`, `lib.rs` |
+| `flux_diagnostics` | Spans, miette error types E000–E036 | `error.rs`, `lib.rs` |
 | `flux_driver` | Unified compile pipeline + IR cache | `pipeline.rs`, `cache.rs`, `options.rs` |
 | `flux_cli` | CLI binary, REPL, project init | `main.rs`, `repl.rs`, `manifest.rs` |
 
@@ -58,6 +58,8 @@ Module-level bindings form a **dataflow graph**:
 Writes settle in **batches**: the outermost `emit` or `act fn` call opens one, nested ones join it, and when it ends each derived value is brought up to date and each watch runs at most once. Reads are current: a write marks dependents dirty, and every global load brings its node up to date first, so a handler that writes a source and then reads a derived value sees the new value. A watch keeps the last values it saw (its memory, separate from derived caches) and runs only when one differs by `==` from what it remembers; `watch x(prev)` binds the remembered value.
 
 The runtime (`flux-runtime`) keeps the graph in `graph.rs` and runs programs in `exec.rs`. Event dispatch and settling use node ids and reused buffers in `ReactiveState`, kept behind a `Box` so that it does not spread the fields calls use over more cache lines. A derived value with a conditional reads its dependencies as it runs (`tracking_scope`), so it depends only on the branch it took.
+
+**Two interpreters.** `flux_ir::flat` compiles a function into one array of 8-byte instructions over numbered registers, and `exec/flat.rs` runs it. A function it does not cover (`None` in `FlatProgram::fns`) runs on the tree-walking VM in `exec/eval.rs` and `exec/stmts.rs`; either may call the other. Both must give the same values, errors, and traces: `flux_cli/tests/flat_vm.rs` compares them. `exec/flat.rs` reads registers and code unchecked, so `flat::verify` must accept every function first; a new instruction needs a case there. The tree-walking VM goes away once flat code covers everything.
 
 **Components.** A `live fn` is compiled as a template of nodes, handlers, and watches. The runtime instantiates it on each call (`flux-runtime/src/exec/live.rs`). Each instance has its own member nodes, handlers, and watches. Instances live while a value holds them. Component code runs on the VM, with the same results under `--jit`.
 

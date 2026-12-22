@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use flux_ir::{CompiledFunction, CompiledProgram, Inst, IrStmt, NodeKind};
+use flux_ir::{CompiledProgram, Inst, IrStmt, NodeKind};
 
 use crate::graph::{ReactiveGraph, RuntimeValue};
 
@@ -55,7 +55,7 @@ pub(crate) fn stack_pop_opt(stack: &mut Vec<RuntimeValue>, context: &str) -> Opt
 pub(crate) fn resolve_load(
     name: &str,
     graph: &ReactiveGraph,
-    functions: &rustc_hash::FxHashMap<String, std::sync::Arc<CompiledFunction>>,
+    functions: &rustc_hash::FxHashMap<String, std::sync::Arc<crate::exec::Function>>,
 ) -> RuntimeValue {
     if let Some(v) = graph.get_by_name(name) {
         return v.clone();
@@ -74,7 +74,7 @@ pub(crate) fn resolve_load(
 pub(crate) fn is_bound(
     name: &str,
     graph: &ReactiveGraph,
-    functions: &rustc_hash::FxHashMap<String, std::sync::Arc<CompiledFunction>>,
+    functions: &rustc_hash::FxHashMap<String, std::sync::Arc<crate::exec::Function>>,
 ) -> bool {
     graph.get_by_name(name).is_some()
         || functions.contains_key(name)

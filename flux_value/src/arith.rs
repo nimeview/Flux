@@ -229,6 +229,9 @@ pub fn binary(op: NumOp, a: &Value, b: &Value) -> Result<Value, ArithError> {
     if let (Some(x), Some(y)) = (as_i64(a), as_i64(b)) {
         return binary_i64(op, x, y);
     }
+    if let (Some(x), Some(y)) = (as_f64(a), as_f64(b)) {
+        return Ok(binary_f64(op, x, y));
+    }
     let (na, nb) = match (num(a), num(b)) {
         (Some(na), Some(nb)) => (na, nb),
         _ => return Err(ArithError::InvalidOperands),
@@ -268,6 +271,29 @@ fn as_i64(v: &Value) -> Option<i64> {
     }
 }
 
+/// `Float64` operands: the common case, without going through [`Num`].
+fn as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Float {
+            width: FloatWidth::F64,
+            bits,
+        } => Some(f64::from_bits(*bits)),
+        _ => None,
+    }
+}
+
+/// IEEE arithmetic on two `Float64`s; it never fails.
+#[inline]
+pub fn binary_f64(op: NumOp, x: f64, y: f64) -> Value {
+    Value::float_f64(match op {
+        NumOp::Add => x + y,
+        NumOp::Sub => x - y,
+        NumOp::Mul => x * y,
+        NumOp::Div => x / y,
+        NumOp::Rem => x % y,
+    })
+}
+
 /// Same results as the `i128` path: an out-of-range result (including
 /// `MIN / -1`) is `Overflow`, and `MIN % -1` is `0`.
 pub fn binary_i64(op: NumOp, x: i64, y: i64) -> Result<Value, ArithError> {
@@ -299,6 +325,9 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     }
     if let (Some(x), Some(y)) = (as_i64(a), as_i64(b)) {
         return Some(x.cmp(&y));
+    }
+    if let (Some(x), Some(y)) = (as_f64(a), as_f64(b)) {
+        return x.partial_cmp(&y);
     }
     match (num(a)?, num(b)?) {
         (Num::Int(_, x), Num::Int(_, y)) => Some(x.cmp(&y)),
@@ -343,6 +372,12 @@ pub fn int_float_cmp(i: i128, f: f64) -> Option<Ordering> {
 /// Compound values (arrays, `Option`, `Result`, structs, enums) are equal
 /// when their parts are, by these same rules: a nested `NaN` is unequal too.
 pub fn values_equal(a: &Value, b: &Value) -> bool {
+    if let (Some(x), Some(y)) = (as_i64(a), as_i64(b)) {
+        return x == y;
+    }
+    if let (Some(x), Some(y)) = (as_f64(a), as_f64(b)) {
+        return x == y;
+    }
     if let (Some(_), Some(_)) = (num(a), num(b)) {
         return compare(a, b) == Some(Ordering::Equal);
     }

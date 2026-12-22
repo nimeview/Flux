@@ -7,8 +7,8 @@ mod tagged;
 mod width;
 
 pub use arith::{
-    binary, binary_i64, bit_not, bitwise, cast, compare, int_from_i128, int_to_i128, negate,
-    promote_int, values_equal, ArithError, BitOp, NumOp,
+    binary, binary_f64, binary_i64, bit_not, bitwise, cast, compare, int_from_i128, int_to_i128,
+    negate, promote_int, values_equal, ArithError, BitOp, NumOp,
 };
 pub use convert::{is_tag_representable, tagged_to_value, value_to_tagged};
 pub use display::{binding_display_name, render, type_display_name, TUPLE_TYPE};

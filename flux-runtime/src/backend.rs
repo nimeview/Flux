@@ -81,6 +81,11 @@ impl JitBackend {
         graph: &ReactiveGraph,
         depth: u64,
     ) -> Option<JitResult> {
+        // Before any argument is converted: most calls in a program that
+        // uses structs or places have no compiled code.
+        if !self.engine.exprs.contains_key(name) {
+            return None;
+        }
         // A struct, `Option`, or `Result` has no tagged form (it would arrive
         // as `()`): the VM runs such a call.
         if !args.iter().all(flux_value::is_tag_representable) {
@@ -236,6 +241,16 @@ impl ActiveBackend {
         None
     }
 
+    /// Whether a call of `name` may run compiled code.
+    pub fn compiles(&self, name: &str) -> bool {
+        #[cfg(feature = "jit")]
+        if let Self::Jit(b) = self {
+            return b.engine.exprs.contains_key(name);
+        }
+        let _ = name;
+        false
+    }
+
     #[cfg(feature = "jit")]
     pub fn try_call_fn(
         &self,
@@ -311,5 +326,38 @@ impl ExecBackend for ActiveBackend {
             #[cfg(feature = "jit")]
             Self::Jit(b) => b.try_eval_derived(name, ctx.graph),
         }
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+mod tests {
+    use super::*;
+
+    fn program(src: &str) -> CompiledProgram {
+        let mut diags = flux_diagnostics::DiagnosticBag::new();
+        let id = flux_diagnostics::SourceId(0);
+        let ast = flux_syntax::parse_program(id, src, &mut diags).unwrap();
+        let hir = flux_hir::lower_program(&ast, &mut diags).unwrap();
+        flux_types::typecheck_program(&hir, id, &mut diags).unwrap();
+        flux_ir::lower_to_ir(&hir, id, &mut diags).unwrap()
+    }
+
+    /// Converting the arguments of a call that has no compiled code cost
+    /// more than a small function's body: such a call must leave at once.
+    #[test]
+    fn a_call_without_compiled_code_prepares_nothing() {
+        let backend = JitBackend::new(&program(
+            "struct P { n: Int }\n\
+             fn boxed(n: Int) -> P { P { n: n } }\n\
+             fn twice(n: Int) -> Int { n * 2 }\n",
+        ));
+        let graph = ReactiveGraph::new();
+        let args = [RuntimeValue::int_i64(21)];
+
+        assert!(backend.try_call_fn("boxed", &args, &graph, 0).is_none());
+        assert!(backend.buffer.borrow().is_empty());
+
+        let twice = backend.try_call_fn("twice", &args, &graph, 0);
+        assert_eq!(twice, Some(Ok(RuntimeValue::int_i64(42))));
     }
 }

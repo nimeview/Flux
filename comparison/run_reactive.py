@@ -4,7 +4,9 @@ and Bun. Best of RUNS per cell. Writes results/reactive.json.
 
 Usage: python3 comparison/run_reactive.py [RUNS]
 """
-import json, pathlib, subprocess, sys, time
+import json, pathlib, subprocess, sys
+
+from measure import run
 
 HERE = pathlib.Path(__file__).parent
 R = HERE / "reactive"
@@ -16,11 +18,9 @@ LIBS = ["SolidJS 2", "Vue reactivity 3.5", "MobX 7", "Preact signals", "Svelte 5
 
 
 def timed(cmd, cwd):
-    t = time.perf_counter()
-    p = subprocess.run(["/usr/bin/time", "-l"] + cmd, cwd=cwd, capture_output=True, text=True)
-    wall = time.perf_counter() - t
-    rss = next((int(l.split()[0]) for l in p.stderr.splitlines() if "maximum resident" in l), 0)
-    return p, wall, rss / 1e6
+    m = run(cmd, cwd)
+    p = subprocess.CompletedProcess(cmd, m["code"], m["out"], m["err"])
+    return p, m["wall"], (m["rss"] or 0) / 1e6
 
 
 def flux(engine, s):

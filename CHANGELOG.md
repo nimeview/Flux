@@ -2,6 +2,15 @@
 
 Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 
+## [Unreleased]
+
+### Changed
+
+- Functions made of numbers, Booleans, strings, conditions, loops, calls, arrays, and tuples now run as flat register bytecode. fannkuch takes 7.1 times fewer VM instructions, fib 5.9 times, and spectral-norm 3.7 times. Functions with enums, closures, reactive reads, or nested places still run on the tree-walking VM. Results, errors, and traces are unchanged. `FLUX_OLD_VM=1` runs everything on the old VM, for comparison.
+- `Float` arithmetic and comparisons take a direct path on the VM: 12% fewer instructions for nbody, 7% for spectral-norm. Results are unchanged.
+- With `--jit`, a call to a function that has no compiled code no longer converts its arguments first. binary-trees (depth 12) takes 17% fewer instructions and is no longer slower than on the VM.
+- The comparison scripts also measure on Linux, through `comparison/measure.py`. `run_compute.py` skips languages that are not installed and takes `--out FILE`.
+
 ## [0.5.0] - 2026-11-27
 
 Flux 0.5 covers work chosen from the [comparison study report](comparison/report/index.html) and fixes bugs found during implementation.

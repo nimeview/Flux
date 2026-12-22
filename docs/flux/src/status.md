@@ -1,6 +1,6 @@
 # Status and limits
 
-Flux is at version 0.4. This page says what you can rely on.
+Flux is at version 0.5. This page says what you can rely on.
 
 ## Stable
 

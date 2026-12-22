@@ -8,6 +8,8 @@ mod vm;
 pub use backend::JitBackend;
 pub use backend::{EvalContext, ExecBackend, JitResult, VmBackend};
 pub use error::{ExecutorError, RuntimeError};
+#[doc(hidden)]
+pub use exec::set_flat_enabled;
 pub use exec::{EventSender, Executor, Host, HostFn};
 pub use flux_ir::{EffectMeta, EffectTrigger, HandlerKind};
 #[cfg(feature = "jit")]

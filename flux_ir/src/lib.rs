@@ -1,4 +1,5 @@
 mod codegen;
+pub mod flat;
 mod graph_readers;
 mod lower;
 mod resolve;

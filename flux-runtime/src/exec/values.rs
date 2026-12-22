@@ -64,6 +64,29 @@ pub(super) fn extract_variant_payload(
     }
 }
 
+/// `base[index]` of an array, a map, or bytes (a `UInt8`).
+pub(super) fn index_value(
+    base: &RuntimeValue,
+    index: &RuntimeValue,
+) -> Result<RuntimeValue, ArithError> {
+    if let RuntimeValue::Map(entries) = base {
+        return flux_value::MapKey::of(index)
+            .and_then(|key| entries.get(&key))
+            .map(|(_, v)| v.clone())
+            .ok_or(ArithError::KeyNotFound);
+    }
+    let at = index.as_int().and_then(|i| usize::try_from(i).ok());
+    let element = match (base, at) {
+        (RuntimeValue::Array(items), Some(i)) => items.get(i).cloned(),
+        (RuntimeValue::Bytes(bytes), Some(i)) => bytes.get(i).map(|b| RuntimeValue::Int {
+            width: flux_value::IntWidth::U8,
+            bits: u64::from(*b),
+        }),
+        _ => None,
+    };
+    element.ok_or(ArithError::IndexOutOfBounds)
+}
+
 /// Both top operands as `Int64`: the common case, computed in place
 /// instead of moving two values off the stack and one back.
 fn top_i64_pair(stack: &[RuntimeValue]) -> Option<(i64, i64)> {
@@ -80,6 +103,22 @@ fn top_i64_pair(stack: &[RuntimeValue]) -> Option<(i64, i64)> {
     }
 }
 
+/// The two topmost operands when both are `Float64`.
+#[inline]
+fn top_f64_pair(stack: &[RuntimeValue]) -> Option<(f64, f64)> {
+    use flux_value::FloatWidth::F64;
+    match stack {
+        [.., RuntimeValue::Float {
+            width: F64,
+            bits: a,
+        }, RuntimeValue::Float {
+            width: F64,
+            bits: b,
+        }] => Some((f64::from_bits(*a), f64::from_bits(*b))),
+        _ => None,
+    }
+}
+
 /// Ordered comparison; NaN compares false, matching IEEE.
 pub(super) fn cmp<F>(stack: &mut Vec<RuntimeValue>, f: F)
 where
@@ -89,6 +128,13 @@ where
         stack.pop();
         if let Some(top) = stack.last_mut() {
             *top = RuntimeValue::Bool(f(x.cmp(&y)));
+        }
+        return;
+    }
+    if let Some((x, y)) = top_f64_pair(stack) {
+        stack.pop();
+        if let Some(top) = stack.last_mut() {
+            *top = RuntimeValue::Bool(x.partial_cmp(&y).is_some_and(f));
         }
         return;
     }
@@ -119,6 +165,13 @@ pub(super) fn arith_binop(stack: &mut Vec<RuntimeValue>, op: NumOp) -> Result<()
         stack.pop();
         if let Some(top) = stack.last_mut() {
             *top = result;
+        }
+        return Ok(());
+    }
+    if let Some((x, y)) = top_f64_pair(stack) {
+        stack.pop();
+        if let Some(top) = stack.last_mut() {
+            *top = flux_value::binary_f64(op, x, y);
         }
         return Ok(());
     }
