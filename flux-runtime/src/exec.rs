@@ -133,7 +133,7 @@ struct ReactiveState {
     /// Per `program.nodes` entry: its dependencies are recorded as it runs.
     node_dynamic: Vec<bool>,
     /// Handler indices per event, in graph order.
-    event_handlers: HashMap<String, std::sync::Arc<[usize]>>,
+    event_handlers: rustc_hash::FxHashMap<String, std::sync::Arc<[usize]>>,
     /// Handler bodies, shared so an event does not copy them.
     handler_bodies: Vec<std::sync::Arc<flux_ir::StmtBlock>>,
     handler_keys: Vec<String>,
@@ -374,7 +374,7 @@ impl Executor {
             .iter()
             .map(|n| node_index.get(&n.name).copied())
             .collect();
-        let mut event_handlers: HashMap<String, std::sync::Arc<[usize]>> = HashMap::new();
+        let mut event_handlers = rustc_hash::FxHashMap::default();
         for (name, &id) in &graph.name_to_id {
             let handlers: Vec<usize> = graph
                 .effects_for_event(id)
@@ -390,7 +390,7 @@ impl Executor {
                 })
                 .collect();
             if !handlers.is_empty() {
-                event_handlers.insert(name.clone(), handlers.into());
+                event_handlers.insert(name.clone(), std::sync::Arc::from(handlers));
             }
         }
         let watch_triggers: Vec<(usize, Vec<NodeId>)> = graph
@@ -538,8 +538,9 @@ impl Executor {
         let last = groups.len() - 1;
         for (g, group) in groups.iter().enumerate() {
             this.defer_propagation = true;
-            for stmt in &stmts[start..group.stmts_end] {
-                this.run_stmt(stmt, &mut Locals::default());
+            let first = this.flat.bodies().init;
+            for (at, stmt) in stmts.iter().enumerate().take(group.stmts_end).skip(start) {
+                this.run_init(first + at, stmt);
                 if this.trap.is_some() {
                     let binding = match stmt {
                         flux_ir::IrStmt::Assign { target, .. } => Some(target.as_str()),
@@ -582,6 +583,16 @@ impl Executor {
         }
         this.drop_dead_instances();
         Ok(this)
+    }
+
+    /// Runs a statement that initializes a module or an instance; `body` is
+    /// its number in the flat code.
+    pub(super) fn run_init(&mut self, body: usize, stmt: &flux_ir::IrStmt) {
+        if self.flat.has(body) {
+            self.run_flat(body, &[]);
+        } else {
+            self.run_stmt(stmt, &mut Locals::default());
+        }
     }
 
     /// The first runtime error raised, if any. Once set, the executor stops
@@ -750,11 +761,17 @@ impl Executor {
     /// at once but settle together when it ends. Returns whether this call
     /// opened it.
     pub(super) fn begin_batch(&mut self) -> bool {
-        if self.defer_propagation || self.in_watch {
+        if self.in_batch() {
             return false;
         }
         self.defer_propagation = true;
         true
+    }
+
+    /// Whether writes now belong to an open batch.
+    #[inline]
+    pub(super) fn in_batch(&self) -> bool {
+        self.defer_propagation || self.in_watch
     }
 
     /// Ends the batch that `begin_batch` opened: recomputes what its writes
@@ -777,9 +794,12 @@ impl Executor {
         if self.trap.is_some() {
             return;
         }
-        let Some(id) = self.resolve_node(name) else {
-            return;
-        };
+        if let Some(id) = self.resolve_node(name) {
+            self.set_source_node(id, value);
+        }
+    }
+
+    pub(super) fn set_source_node(&mut self, id: NodeId, value: RuntimeValue) {
         if !matches!(self.graph.nodes[id.0 as usize].kind, NodeKind::Source) {
             return;
         }
@@ -955,6 +975,10 @@ impl Executor {
     }
 
     fn eval_derived_vm(&mut self, idx: usize) -> RuntimeValue {
+        let body = self.flat.bodies().nodes + idx;
+        if self.flat.has(body) {
+            return self.run_flat(body, &[]);
+        }
         let code = self.node_code[idx].clone();
         let value = self.eval_expr(&code, &mut Locals::default());
         // HIR allows control flow in match arms only inside functions.
@@ -1336,12 +1360,19 @@ impl Executor {
                 let body = self.reactive.watch_bodies[idx].clone();
                 let prev = self.program.watches[idx].prev.as_ref().map(|_| prev);
                 if receiver.is_some() || !self.try_run_jit_watch(idx, &body, prev.clone()) {
-                    let mut locals = Locals::default();
-                    if let Some(prev) = prev {
-                        // `prev` is slot 0.
-                        locals.set(0, prev);
-                    }
-                    self.with_receiver(receiver, |this| this.run_stmts(&body, &mut locals));
+                    let flat = self.flat.bodies().watches + idx;
+                    self.with_receiver(receiver, |this| {
+                        if this.flat.has(flat) {
+                            this.run_flat(flat, prev.as_slice());
+                            return;
+                        }
+                        let mut locals = Locals::default();
+                        if let Some(prev) = prev {
+                            // `prev` is slot 0.
+                            locals.set(0, prev);
+                        }
+                        this.run_stmts(&body, &mut locals);
+                    });
                     if self.trap.is_some() {
                         self.push_trace_frame("watch".to_string(), None);
                     }

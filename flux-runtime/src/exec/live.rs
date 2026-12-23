@@ -19,14 +19,21 @@ use std::sync::Arc;
 use flux_ir::{NodeKind as IrNodeKind, StmtBlock};
 use flux_value::{InstanceMailbox, InstanceRef};
 
-use super::{Executor, Locals, LOCALS_POOL_LIMIT};
+use super::{Executor, LOCALS_POOL_LIMIT};
 use crate::graph::{NodeId, RuntimeValue};
 
 /// One instance of a component.
 pub(super) struct Instance {
     pub(super) template: usize,
-    /// Each member's node, by the member's internal name.
-    pub(super) nodes: rustc_hash::FxHashMap<String, NodeId>,
+    /// Each member's node, in the order of the template's `nodes`.
+    pub(super) nodes: Vec<NodeId>,
+}
+
+/// Which member of which component an entry of `program.nodes` is.
+#[derive(Clone, Copy)]
+pub(super) struct MemberAt {
+    template: usize,
+    at: usize,
 }
 
 /// What the executor keeps about components and their instances.
@@ -39,13 +46,18 @@ pub(super) struct LiveState {
     pub(super) node_receiver: Vec<Option<u64>>,
     /// Indices into `program.nodes` of the templates' members.
     pub(super) template_nodes: HashSet<usize>,
+    /// Per entry of `program.nodes`: the member it is, if it is one.
+    pub(super) members: Vec<Option<MemberAt>>,
+    /// The members' entries of `program.nodes`, by internal name.
+    pub(super) member_names: rustc_hash::FxHashMap<String, usize>,
+    pub(super) templates: Vec<Arc<flux_ir::CompiledTemplate>>,
     /// The templates' events (internal names), with their handlers.
-    pub(super) member_events: HashMap<String, Vec<usize>>,
+    pub(super) member_events: rustc_hash::FxHashMap<String, Vec<usize>>,
     /// The templates' handlers of global events, by template.
     pub(super) global_handlers: Vec<Vec<usize>>,
     /// Instances' handlers of each global event, in the order the
     /// instances were made.
-    pub(super) subscriptions: HashMap<String, Vec<(u64, usize)>>,
+    pub(super) subscriptions: rustc_hash::FxHashMap<String, Vec<(u64, usize)>>,
     /// Watches of instances made since watches last ran: they run once.
     pub(super) first_runs: bool,
 }
@@ -54,9 +66,16 @@ impl LiveState {
     pub(super) fn new(program: &flux_ir::CompiledProgram) -> Self {
         let mut state = LiveState {
             next_id: 1,
+            members: vec![None; program.nodes.len()],
+            templates: program.templates.iter().cloned().map(Arc::new).collect(),
             ..Default::default()
         };
-        for template in &program.templates {
+        for (t, template) in program.templates.iter().enumerate() {
+            for (at, &node) in template.nodes.iter().enumerate() {
+                state.members[node] = Some(MemberAt { template: t, at });
+                let name = program.nodes[node].name.clone();
+                state.member_names.insert(name, node);
+            }
             state.template_nodes.extend(template.nodes.iter().copied());
             let mut global = Vec::new();
             for &h in &template.on_handlers {
@@ -97,8 +116,25 @@ impl LiveState {
 impl Executor {
     /// The node a member name means for the current receiver.
     pub(super) fn member_node(&self, name: &str) -> Option<NodeId> {
-        let receiver = self.receiver?;
-        self.live.instances.get(&receiver)?.nodes.get(name).copied()
+        let member = *self.live.member_names.get(name)?;
+        self.own_node(member)
+    }
+
+    /// The current receiver's node for the member `program.nodes[member]`.
+    #[inline]
+    pub(super) fn own_node(&self, member: usize) -> Option<NodeId> {
+        self.node_in(self.receiver?, member)
+    }
+
+    /// Instance `id`'s node for the member `program.nodes[member]`.
+    #[inline]
+    fn node_in(&self, id: u64, member: usize) -> Option<NodeId> {
+        let member = (*self.live.members.get(member)?)?;
+        let instance = self.live.instances.get(&id)?;
+        if instance.template != member.template {
+            return None;
+        }
+        instance.nodes.get(member.at).copied()
     }
 
     /// The node `name` means here: a global binding, or the receiver's member
@@ -131,12 +167,17 @@ impl Executor {
     /// `a.n`: the current value of member `name` of instance `handle`, read
     /// like a binding (a dependency of the value being computed).
     pub(super) fn read_member(&mut self, handle: &RuntimeValue, name: &str) -> RuntimeValue {
+        let Some(&member) = self.live.member_names.get(name) else {
+            self.raise(flux_value::ArithError::Internal);
+            return RuntimeValue::Unit;
+        };
+        self.read_member_at(handle, member)
+    }
+
+    /// `read_member` of the member `program.nodes[member]`.
+    pub(super) fn read_member_at(&mut self, handle: &RuntimeValue, member: usize) -> RuntimeValue {
         let node = match handle {
-            RuntimeValue::Instance(instance) => self
-                .live
-                .instances
-                .get(&instance.id)
-                .and_then(|i| i.nodes.get(name).copied()),
+            RuntimeValue::Instance(instance) => self.node_in(instance.id, member),
             _ => None,
         };
         let Some(id) = node else {
@@ -158,6 +199,22 @@ impl Executor {
         let id = instance.id;
         // `args` keeps the instance alive while its code runs.
         self.with_receiver(Some(id), |this| this.call_function(name, &args[1..]))
+    }
+
+    /// [`Self::call_member`] with the function at hand.
+    pub(super) fn call_member_fn(
+        &mut self,
+        func: &Arc<super::Function>,
+        args: &[RuntimeValue],
+    ) -> RuntimeValue {
+        let Some(RuntimeValue::Instance(instance)) = args.first() else {
+            self.raise(flux_value::ArithError::Internal);
+            return RuntimeValue::Unit;
+        };
+        let id = instance.id;
+        self.with_receiver(Some(id), |this| {
+            this.call_user(&func.name, func, &args[1..])
+        })
     }
 
     /// `emit a.Inc(…)`: runs instance `args[0]`'s handlers of `event`.
@@ -221,6 +278,7 @@ impl Executor {
         receiver: Option<u64>,
     ) -> bool {
         let body: Arc<StmtBlock> = self.reactive.handler_bodies[idx].clone();
+        let flat = self.flat.bodies().handlers + idx;
         let mut locals = self.locals_pool.pop().unwrap_or_default();
         // A handler's values are slots `0..n`.
         let named = self.program.on_handlers[idx].params.len().min(values.len());
@@ -230,7 +288,14 @@ impl Executor {
         let ran_native =
             receiver.is_none() && self.try_run_jit_on(idx, &body, &mut locals, &values[..named]);
         if !ran_native {
-            self.with_receiver(receiver, |this| this.run_stmts(&body, &mut locals));
+            let params = self.program.on_handlers[idx].params.len();
+            self.with_receiver(receiver, |this| {
+                if params == named && this.flat.has(flat) {
+                    this.run_flat(flat, &values[..named])
+                } else {
+                    this.run_stmts(&body, &mut locals)
+                }
+            });
             if self.trap.is_some() {
                 self.push_trace_frame(format!("on {}", event_shown(event)), None);
             }
@@ -251,7 +316,7 @@ impl Executor {
     pub(super) fn construct(&mut self, template: usize, args: Vec<RuntimeValue>) -> RuntimeValue {
         let id = self.live.next_id;
         self.live.next_id += 1;
-        let tmpl = self.program.templates[template].clone();
+        let tmpl = Arc::clone(&self.live.templates[template]);
         let handle = RuntimeValue::Instance(Arc::new(InstanceRef {
             id,
             type_name: tmpl.name.clone(),
@@ -261,7 +326,7 @@ impl Executor {
 
         // A node per member: sources start with their literal value (a
         // parameter with its argument), derived values are computed below.
-        let mut nodes = rustc_hash::FxHashMap::default();
+        let mut nodes = Vec::with_capacity(tmpl.nodes.len());
         let mut proto_to_node: HashMap<usize, NodeId> = HashMap::new();
         let mut derived = Vec::new();
         for &proto in &tmpl.nodes {
@@ -281,7 +346,7 @@ impl Executor {
             self.grow_node_tables();
             self.reactive.node_of[node.0 as usize] = is_derived.then_some(proto);
             self.live.node_receiver[node.0 as usize] = Some(id);
-            nodes.insert(ir_name, node);
+            nodes.push(node);
             proto_to_node.insert(proto, node);
             if is_derived {
                 derived.push((node, proto));
@@ -312,17 +377,12 @@ impl Executor {
             })
             .collect();
         self.graph.connect(edges);
-        self.live.instances.insert(
-            id,
-            super::live::Instance {
-                template,
-                nodes: nodes.clone(),
-            },
-        );
+        self.live.instances.insert(id, Instance { template, nodes });
 
         self.with_receiver(Some(id), |this| {
-            for stmt in &tmpl.init_stmts {
-                this.run_stmt(stmt, &mut Locals::default());
+            let first = this.flat.bodies().templates[template];
+            for (at, stmt) in tmpl.init_stmts.iter().enumerate() {
+                this.run_init(first + at, stmt);
                 if this.trap.is_some() {
                     this.push_trace_frame(
                         flux_value::type_display_name(&tmpl.name).to_string(),
@@ -362,12 +422,11 @@ impl Executor {
         }
         for &w in &tmpl.watches {
             let watch = &self.program.watches[w];
-            let graph = &self.graph;
             let find = |name: &String| {
-                nodes
-                    .get(name)
-                    .copied()
-                    .or_else(|| graph.name_to_id.get(name).copied())
+                let member = self.live.member_names.get(name);
+                member
+                    .and_then(|&m| self.node_in(id, m))
+                    .or_else(|| self.graph.name_to_id.get(name).copied())
             };
             let triggers: Vec<NodeId> = match &watch.target {
                 Some(target) => find(target).into_iter().collect(),
@@ -397,7 +456,7 @@ impl Executor {
                 continue;
             }
             if let Some(instance) = self.live.instances.get(&id) {
-                for node in instance.nodes.values() {
+                for node in &instance.nodes {
                     instances_in(self.graph.get(*node), &mut stack);
                 }
             }
@@ -459,8 +518,7 @@ impl Executor {
                 let Some(instance) = self.live.instances.remove(&id) else {
                     continue;
                 };
-                let _ = instance.template;
-                let ids: Vec<NodeId> = instance.nodes.values().copied().collect();
+                let ids = instance.nodes;
                 for &node in &ids {
                     let at = node.0 as usize;
                     if self.reactive.stale[at] {
@@ -552,7 +610,7 @@ fn replace_handles(value: &RuntimeValue) -> RuntimeValue {
             },
         ),
         RuntimeValue::Closure(c) => RuntimeValue::Closure(Arc::new(flux_value::ClosureValue {
-            function: c.function.clone(),
+            function: c.function,
             captured: c.captured.iter().map(replace_handles).collect(),
         })),
         RuntimeValue::Option(Some(v)) => RuntimeValue::Option(Some(Box::new(replace_handles(v)))),

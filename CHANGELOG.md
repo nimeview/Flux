@@ -6,12 +6,16 @@ Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 
 ### Changed
 
-- Functions made of numbers, strings, conditions, loops, calls, arrays, tuples, structs, enums, `match`, `?`, `with`, and assignments to parts such as `bodies[i].x -= d` now run as flat register bytecode. With the smaller values below, fannkuch takes 11.7 times fewer VM instructions, fib 8.6 times, spectral-norm 6.8 times, nbody 6.6 times, binary-trees 5.8 times, strings 2.5 times, and maps 2.3 times. Functions with closures or reactive reads and writes, and `act fn`s, still run on the tree-walking VM. Results, errors, and traces are unchanged. `FLUX_OLD_VM=1` runs everything on the old VM, for comparison.
+- The VM now runs flat register bytecode: functions, closures, derived values, `on` handlers, `watch`, initialization, and `live fn` components. With the smaller values below, fannkuch takes 11.3 times fewer VM instructions, fib 8.2 times, spectral-norm 6.4 times, nbody 6.5 times, binary-trees 5.7 times, strings 2.5 times, and maps 2.3 times. Reactive programs take 24–41% fewer than with only functions as bytecode (chain, counters, fan, todos). `map`, `filter`, and the other methods that take a function find it once, not once per element. Results, errors, and traces are unchanged. `FLUX_OLD_VM=1` runs everything on the old tree-walking VM, for comparison, until it is removed.
 - A value takes 16 bytes instead of 32. Strings are shared and copied on write, like arrays; a struct's field names are stored once per type; a struct variant is one allocation instead of two. `to_string`, `join`, `split`, `get_or`, and map assignment copy less.
-- `flux_value` (Rust API): `Value::String` holds a `Text` (`Value::string("x")` makes one), `Value::Result(Ok(v))` is `Value::Ok(v)` and `Value::Result(Err(v))` is `Value::Err(v)`, and `EnumValue::payload` is a `Payload`.
+- `flux_value` (Rust API): `Value::String` holds a `Text` (`Value::string("x")` makes one), `Value::Result(Ok(v))` is `Value::Ok(v)` and `Value::Result(Err(v))` is `Value::Err(v)`, `EnumValue::payload` is a `Payload`, and `ClosureValue::function` is a `Name`.
 - `Float` arithmetic and comparisons take a direct path on the VM: 12% fewer instructions for nbody, 7% for spectral-norm. Results are unchanged.
 - With `--jit`, a call to a function that has no compiled code no longer converts its arguments first. binary-trees (depth 12) takes 17% fewer instructions and is no longer slower than on the VM.
 - The comparison scripts also measure on Linux, through `comparison/measure.py`. `run_compute.py` skips languages that are not installed and takes `--out FILE`.
+
+### Fixed
+
+- A function with a `mut` parameter whose last line calls a component's method (`c.bump(2)`) no longer stops with an internal error.
 
 ## [0.5.0] - 2026-11-27
 

@@ -19,7 +19,7 @@ use super::values::{
     display_fn_name, extract_variant_payload, index_value, to_runtime, variant_tag_eq,
 };
 use super::{Executor, Function};
-use crate::graph::RuntimeValue;
+use crate::graph::{NodeId, RuntimeValue};
 
 const _: () = assert!(std::mem::size_of::<Op>() == 8);
 
@@ -48,8 +48,22 @@ pub(super) struct FlatCode {
     units: Vec<RuntimeValue>,
     /// Every function, for calls to those without flat code.
     functions: Vec<Arc<Function>>,
-    /// Per function: the JIT compiled it, so a call must offer it that first.
-    native: Vec<bool>,
+    /// Per function: how a call must treat it.
+    ways: Vec<Way>,
+    bodies: flat::Bodies,
+}
+
+/// How to call a function that has flat code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// In a frame of the caller's loop.
+    Here,
+    /// The JIT compiled it, so a call must offer it that first.
+    Native,
+    /// An `act fn`: outside a batch, a call is one.
+    Act,
+    /// Both.
+    NativeAct,
 }
 
 impl FlatCode {
@@ -58,15 +72,29 @@ impl FlatCode {
         functions: Vec<Arc<Function>>,
         native: Vec<bool>,
     ) -> Self {
+        let ways = functions
+            .iter()
+            .zip(native)
+            .map(|(f, native)| match (native, f.act) {
+                (false, false) => Way::Here,
+                (true, false) => Way::Native,
+                (false, true) => Way::Act,
+                (true, true) => Way::NativeAct,
+            })
+            .collect();
         let mut code = Self {
-            fns: program.functions.iter().map(|_| None).collect(),
+            fns: Vec::new(),
+            bodies: flat::Bodies {
+                templates: vec![0; program.templates.len()],
+                ..Default::default()
+            },
             library: Vec::new(),
             consts: Vec::new(),
             shapes: Vec::new(),
             variants: Vec::new(),
             units: Vec::new(),
             functions,
-            native,
+            ways,
         };
         if !ENABLED.with(std::cell::Cell::get) {
             return code;
@@ -98,6 +126,7 @@ impl FlatCode {
             .map(|v| RuntimeValue::user_enum(v.type_name, v.name, Payload::None))
             .collect();
         code.variants = flat.variants;
+        code.bodies = flat.bodies;
         code
     }
 
@@ -105,8 +134,16 @@ impl FlatCode {
         self.fns.get(index).is_some_and(Option::is_some)
     }
 
-    pub(super) fn covered(&self) -> usize {
-        self.fns.iter().flatten().count()
+    pub(super) fn bodies(&self) -> &flat::Bodies {
+        &self.bodies
+    }
+
+    /// How many functions, and how many other bodies, have flat code.
+    pub(super) fn covered(&self) -> (usize, usize) {
+        let functions = self.functions.len().min(self.fns.len());
+        let (functions, others) = self.fns.split_at(functions);
+        let count = |fns: &[Option<FlatFn>]| fns.iter().flatten().count();
+        (count(functions), count(others))
     }
 }
 
@@ -299,6 +336,23 @@ fn new_struct(shape: &Shape, values: &mut [RuntimeValue]) -> RuntimeValue {
     RuntimeValue::user_struct(shape.type_name, new_fields(shape, values))
 }
 
+/// Copies `values` into the registers from `at` on.
+#[inline(never)]
+fn load(regs: &mut [RuntimeValue], at: usize, values: &[RuntimeValue]) {
+    for (reg, value) in regs[at..].iter_mut().zip(values) {
+        *reg = copy(value);
+    }
+}
+
+#[inline(never)]
+fn new_closure(function: Name, captured: &mut [RuntimeValue]) -> RuntimeValue {
+    let captured = captured
+        .iter_mut()
+        .map(|v| std::mem::replace(v, RuntimeValue::Unit))
+        .collect();
+    RuntimeValue::Closure(Arc::new(flux_value::ClosureValue { function, captured }))
+}
+
 #[inline(never)]
 fn new_enum(variant: Variant, payload: Payload) -> RuntimeValue {
     RuntimeValue::user_enum(variant.type_name, variant.name, payload)
@@ -368,6 +422,23 @@ fn find_place<'a>(
     Ok(Some(part))
 }
 
+/// The part of `root` that `steps` reach through `keys`.
+fn part_of(
+    root: &RuntimeValue,
+    steps: &[Step],
+    keys: &[RuntimeValue],
+    f: &FlatFn,
+) -> Result<RuntimeValue, ArithError> {
+    match (steps, root, keys) {
+        ([Step::Index], RuntimeValue::Array(items), [int64!(at)]) => usize::try_from(*at as i64)
+            .ok()
+            .and_then(|at| items.get(at))
+            .map(copy)
+            .ok_or(ArithError::IndexOutOfBounds),
+        _ => place::get(root, &path_of(steps, keys, f)),
+    }
+}
+
 /// Replaces a part [`find_place`] does not reach, as the other VM does.
 #[inline(never)]
 fn set_place(
@@ -377,8 +448,12 @@ fn set_place(
     value: RuntimeValue,
     f: &FlatFn,
 ) -> Result<(), ArithError> {
+    place::update(root, &path_of(steps, keys, f), value)
+}
+
+fn path_of<'a>(steps: &[Step], keys: &[RuntimeValue], f: &'a FlatFn) -> Vec<Key<'a>> {
     let mut keys = keys.iter();
-    let path: Vec<Key<'_>> = steps
+    steps
         .iter()
         .filter_map(|step| {
             Some(match step {
@@ -386,33 +461,164 @@ fn set_place(
                 Step::Field(n) => Key::Field(&f.names[usize::from(*n)]),
             })
         })
-        .collect();
-    place::update(root, &path, value)
+        .collect()
 }
 
 impl Executor {
     /// How many functions run as flat code, of how many.
     #[doc(hidden)]
     pub fn flat_functions(&self) -> (usize, usize) {
-        (self.flat.covered(), self.program.functions.len())
+        (self.flat.covered().0, self.program.functions.len())
     }
 
-    /// Runs function `index`, which has flat code. The caller has counted
-    /// the call; `args` are as many as its parameters.
+    /// How many bodies that are not functions (derived values, handlers,
+    /// watches, initialization) run as flat code, of how many.
+    #[doc(hidden)]
+    pub fn flat_bodies(&self) -> (usize, usize) {
+        let program = &self.program;
+        let derived = |n: &&flux_ir::IrNode| n.kind == flux_ir::NodeKind::Derived;
+        let templates = program.templates.iter().map(|t| t.init_stmts.len());
+        let all = program.nodes.iter().filter(derived).count()
+            + program.watches.len()
+            + program.on_handlers.len()
+            + program.init_stmts.len()
+            + templates.sum::<usize>();
+        (self.flat.covered().1, all)
+    }
+
+    /// Runs function or other body `index`, which has flat code. The caller
+    /// has counted the call; `args` are as many as its parameters.
     pub(super) fn run_flat(&mut self, index: usize, args: &[RuntimeValue]) -> RuntimeValue {
         let mut stack = self.flat_stacks.pop().unwrap_or_default();
-        let value = self.run_flat_on(&mut stack, index, args);
-        if self.flat_stacks.len() < super::LOCALS_POOL_LIMIT {
-            self.flat_stacks.push(stack);
-        }
+        let value = self.run_flat_on(&mut stack, index, args, &[]);
+        self.keep_flat_stack(stack);
         value
     }
 
-    fn run_flat_on(
+    pub(super) fn keep_flat_stack(&mut self, stack: FlatStack) {
+        if self.flat_stacks.len() < super::LOCALS_POOL_LIMIT {
+            self.flat_stacks.push(stack);
+        }
+    }
+
+    /// Whether a call of function `callee`, which has flat code, takes a
+    /// frame of the running loop.
+    #[inline(always)]
+    pub(super) fn calls_here(&self, code: &FlatCode, callee: usize) -> bool {
+        // Compiled code that failed once is not tried again.
+        match code.ways[callee] {
+            Way::Here => true,
+            Way::Native => self.vm_only,
+            Way::Act => self.in_batch(),
+            Way::NativeAct => self.vm_only && self.in_batch(),
+        }
+    }
+
+    /// The function that calling `callee` with `argc` arguments runs, if a
+    /// frame of the running loop can hold it.
+    #[inline(never)]
+    fn function_of<'a>(
+        &self,
+        code: &'a FlatCode,
+        callee: &RuntimeValue,
+        argc: usize,
+    ) -> Option<(usize, &'a FlatFn)> {
+        let (name, captured) = match callee {
+            RuntimeValue::String(name) => (name.as_str(), 0),
+            RuntimeValue::Closure(c) => (&*c.function, c.captured.len()),
+            _ => return None,
+        };
+        let index = self.functions.get(name)?.index;
+        let f = code.fns.get(index)?.as_ref()?;
+        let fits = usize::from(f.params) == argc + captured;
+        (fits && self.calls_here(code, index)).then_some((index, f))
+    }
+
+    /// The graph node an instruction names; without one, raises an error.
+    #[inline]
+    fn node_at(&mut self, own: bool, n: u16) -> Option<NodeId> {
+        if !own {
+            return Some(NodeId(n.into()));
+        }
+        let id = self.own_node(n.into());
+        if id.is_none() {
+            let name = self.program.nodes[usize::from(n)].name.clone();
+            self.unbound(&name);
+        }
+        id
+    }
+
+    #[inline(never)]
+    fn write_node(&mut self, own: bool, n: u16, value: RuntimeValue) {
+        if let Some(id) = self.node_at(own, n) {
+            self.set_source_node(id, value);
+        }
+    }
+
+    /// The part of a source that `place` names.
+    #[inline(never)]
+    fn source_part(
+        &mut self,
+        place: &flat::Place,
+        keys: &[RuntimeValue],
+        f: &FlatFn,
+    ) -> Result<RuntimeValue, ArithError> {
+        let source = place.source.and_then(|s| self.node_at(s.own, s.n));
+        let id = source.ok_or(ArithError::Internal)?;
+        part_of(self.graph.get(id), &place.steps, keys, f)
+    }
+
+    /// Replaces the part of a source that `place` names. The source lets go
+    /// of its value while that happens, so it is changed in place rather
+    /// than copied; it gets it back either way.
+    #[inline(never)]
+    fn set_source_part(
+        &mut self,
+        place: &flat::Place,
+        keys: &[RuntimeValue],
+        value: RuntimeValue,
+        f: &FlatFn,
+    ) -> Result<(), ArithError> {
+        let source = place.source.and_then(|s| self.node_at(s.own, s.n));
+        let id = source.ok_or(ArithError::Internal)?;
+        let held = &mut self.graph.nodes[id.0 as usize].value;
+        let mut root = std::mem::replace(held, RuntimeValue::Unit);
+        let result = match find_place(&mut root, &place.steps, keys, f) {
+            Ok(Some(part)) => {
+                *part = value;
+                Ok(())
+            }
+            Ok(None) => set_place(&mut root, &place.steps, keys, value, f),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => self.set_source_node(id, root),
+            Err(_) => self.graph.nodes[id.0 as usize].value = root,
+        }
+        result
+    }
+
+    /// The current value of a reactive value, recording that it was read;
+    /// `None` after a runtime error.
+    #[inline(never)]
+    fn read_node(&mut self, own: bool, n: u16) -> Option<&RuntimeValue> {
+        let id = self.node_at(own, n)?;
+        self.record_dep(id);
+        self.refresh(id);
+        if self.trap.is_some() {
+            return None;
+        }
+        Some(self.graph.get(id))
+    }
+
+    /// [`Self::run_flat`] on registers of the caller's; `more` are arguments
+    /// that follow `args`.
+    pub(super) fn run_flat_on(
         &mut self,
         stack: &mut FlatStack,
         index: usize,
         args: &[RuntimeValue],
+        more: &[RuntimeValue],
     ) -> RuntimeValue {
         let code = Arc::clone(&self.flat);
         let code = &*code;
@@ -424,9 +630,8 @@ impl Executor {
         if regs.len() < usize::from(f.regs) {
             regs.resize(usize::from(f.regs), RuntimeValue::Unit);
         }
-        for (reg, arg) in regs.iter_mut().zip(args) {
-            *reg = arg.clone();
-        }
+        load(regs, 0, args);
+        load(regs, args.len(), more);
         let mut base = 0usize;
         // The frame's first register. Derived again whenever `regs` may have
         // moved; between those points nothing else touches `regs`.
@@ -571,6 +776,46 @@ impl Executor {
                 self.raise($e);
                 break;
             }};
+        }
+        // Starts a frame of function `$callee` whose first registers are the
+        // caller's from `$a` on.
+        macro_rules! enter {
+            ($callee:expr, $next:expr, $a:expr, $d:expr) => {{
+                self.call_depth += 1;
+                frames.push(Frame {
+                    function: function as u32,
+                    pc: pc!() as u32,
+                    base: base as u32,
+                    d: $d,
+                });
+                base += usize::from($a);
+                function = $callee;
+                f = $next;
+                ip = f.code.as_ptr();
+                let need = base + usize::from(f.regs);
+                if need > regs.len() {
+                    regs.resize(need.max(regs.len() * 2), RuntimeValue::Unit);
+                }
+                // SAFETY: `base + f.regs <= regs.len()` from here on.
+                frame = unsafe { regs.as_mut_ptr().add(base) };
+            }};
+        }
+        // Moves the `$n` values from `$a` on into a vector.
+        macro_rules! collect {
+            ($a:expr, $n:expr) => {
+                span!($a, $n)
+                    .iter_mut()
+                    .map(|v| std::mem::replace(v, RuntimeValue::Unit))
+                    .collect::<Vec<_>>()
+            };
+        }
+        // Leaves the loop if what just ran raised an error.
+        macro_rules! check {
+            () => {
+                if self.trap.is_some() {
+                    break;
+                }
+            };
         }
         // Goes back to the caller with `$value`, or out with it.
         macro_rules! leave {
@@ -875,12 +1120,12 @@ impl Executor {
                 Op::SetPlace { p, a, i, v } => {
                     let place = &f.places[usize::from(p)];
                     let keys = span!(i, place.keys());
-                    let result = match find_place(&mut r!(a), &place.0, keys, f) {
+                    let result = match find_place(&mut r!(a), &place.steps, keys, f) {
                         Ok(Some(part)) => {
                             store!(part, v);
                             Ok(())
                         }
-                        Ok(None) => set_place(&mut r!(a), &place.0, keys, value!(v), f),
+                        Ok(None) => set_place(&mut r!(a), &place.steps, keys, value!(v), f),
                         Err(e) => Err(e),
                     };
                     if i >= f.locals {
@@ -967,30 +1212,12 @@ impl Executor {
 
                 Op::Call { d, a, f: callee } => {
                     let callee = usize::from(callee);
-                    // Compiled code that failed once is not tried again.
-                    let native = code.native[callee] && !self.vm_only;
                     match &code.fns[callee] {
-                        Some(next) if !native => {
+                        Some(next) if self.calls_here(code, callee) => {
                             if self.call_depth >= flux_value::MAX_CALL_DEPTH {
                                 fail!(ArithError::CallDepthExceeded)
                             }
-                            self.call_depth += 1;
-                            frames.push(Frame {
-                                function: function as u32,
-                                pc: pc!() as u32,
-                                base: base as u32,
-                                d,
-                            });
-                            base += usize::from(a);
-                            function = callee;
-                            f = next;
-                            ip = next.code.as_ptr();
-                            let need = base + usize::from(f.regs);
-                            if need > regs.len() {
-                                regs.resize(need.max(regs.len() * 2), RuntimeValue::Unit);
-                            }
-                            // SAFETY: `base + f.regs <= regs.len()` from here on.
-                            frame = unsafe { regs.as_mut_ptr().add(base) };
+                            enter!(callee, next, a, d);
                         }
                         _ => {
                             let func = &code.functions[callee];
@@ -1027,6 +1254,103 @@ impl Executor {
                     }
                     put!(d, result);
                 }
+
+                Op::Closure { count, d, a, n } => {
+                    let captured = span!(a, usize::from(count));
+                    put!(d, new_closure(f.names[usize::from(n)], captured));
+                }
+                Op::CallValue { argc, d, a } => {
+                    let callee = take!(a);
+                    let argc = usize::from(argc);
+                    let target = self.function_of(code, &callee, argc);
+                    if let Some((index, next)) = target {
+                        if self.call_depth >= flux_value::MAX_CALL_DEPTH {
+                            fail!(ArithError::CallDepthExceeded)
+                        }
+                        enter!(index, next, a + 1, d);
+                        // Its captures follow its own parameters.
+                        if let RuntimeValue::Closure(closure) = &callee {
+                            load(regs, base + argc, &closure.captured);
+                            // SAFETY: as in `enter`; `regs` was borrowed.
+                            frame = unsafe { regs.as_mut_ptr().add(base) };
+                        }
+                    } else {
+                        let Some(mut callback) = self.callback(&callee, argc) else {
+                            fail!(ArithError::Internal)
+                        };
+                        let args = span!(a + 1, argc);
+                        let result = self.call_callback(&mut callback, args);
+                        args.fill(RuntimeValue::Unit);
+                        check!();
+                        put!(d, result);
+                    }
+                }
+
+                Op::Read { own, d, n } => match self.read_node(own, n) {
+                    Some(v) => put_copy!(d, v),
+                    None => break,
+                },
+                Op::Write { own, a, n } => {
+                    let v = value!(a);
+                    self.write_node(own, n, v);
+                    check!();
+                }
+                Op::LetGo { own, a, n } => {
+                    let Some(id) = self.node_at(own, n) else {
+                        break;
+                    };
+                    self.let_go(id, Some(&at!(a)));
+                }
+                Op::SourcePart { d, p, i } => {
+                    let place = &f.places[usize::from(p)];
+                    let part = self.source_part(place, span!(i, place.keys()), f);
+                    set!(d, part)
+                }
+                Op::SetSource { p, i, v } => {
+                    let place = &f.places[usize::from(p)];
+                    let v = value!(v);
+                    let keys = span!(i, place.keys());
+                    let result = self.set_source_part(place, keys, v, f);
+                    if i >= f.locals {
+                        for key in keys.iter_mut().filter(|k| !is_plain(k)) {
+                            *key = RuntimeValue::Unit;
+                        }
+                    }
+                    if let Err(e) = result {
+                        fail!(e)
+                    }
+                    check!();
+                }
+                Op::Emit { argc, a, n } => {
+                    let values = collect!(a, usize::from(argc));
+                    self.emit_values(&f.names[usize::from(n)], values);
+                    check!();
+                }
+
+                Op::Member { d, a, n } => {
+                    let v = self.read_member_at(&at!(a), usize::from(n));
+                    check!();
+                    put!(d, v);
+                }
+                Op::Construct { argc, d, a, t } => {
+                    let args = collect!(a, usize::from(argc));
+                    let v = self.construct(usize::from(t), args);
+                    check!();
+                    put!(d, v);
+                }
+                Op::CallMember { d, a, f: callee } => {
+                    let func = &code.functions[usize::from(callee)];
+                    let args = span!(a, func.params.len() + 1);
+                    let result = self.call_member_fn(func, args);
+                    args.fill(RuntimeValue::Unit);
+                    check!();
+                    put!(d, result);
+                }
+                Op::EmitMember { argc, a, n } => {
+                    let values = collect!(a, usize::from(argc) + 1);
+                    self.emit_member(&f.names[usize::from(n)], values);
+                    check!();
+                }
                 // A number is read before its register can be reused.
                 Op::Return { a } => match at!(a) {
                     int64!(n) => leave!(n as i64, int, put_int),
@@ -1046,7 +1370,10 @@ impl Executor {
                         err.pending_loc = f.locs[pc - 1];
                     }
                 }
-                self.push_trace_frame(display_fn_name(&f.name), None);
+                // Whoever started another body names it.
+                if function < code.functions.len() {
+                    self.push_trace_frame(display_fn_name(&f.name), None);
+                }
             }
             let Some(caller) = frames.pop() else {
                 break;

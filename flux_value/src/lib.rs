@@ -198,7 +198,7 @@ impl PartialEq for InstanceRef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosureValue {
-    pub function: String,
+    pub function: Name,
     pub captured: Vec<Value>,
 }
 

@@ -27,6 +27,19 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
         let n = s.order.len();
         span(a, n) && s.names.len() == n && s.order.iter().all(|at| usize::from(*at) < n)
     };
+    let node = |n: u16| usize::from(n) < program.nodes;
+    let place = |p: u16, i: u16| {
+        f.places.get(usize::from(p)).filter(|p| {
+            let named =
+                |s: &Step| matches!(s, Step::Index) || matches!(s, Step::Field(n) if name(*n));
+            span(i, p.keys()) && p.steps.iter().all(named)
+        })
+    };
+    let of_source = |p: u16, i: u16| {
+        let source = place(p, i).and_then(|p| p.source);
+        source.is_some_and(|source| node(source.n))
+    };
+    let params = |f: u16| program.params.get(usize::from(f)).map(|&n| usize::from(n));
     for (at, op) in f.code.iter().enumerate() {
         if op.target().is_some_and(|t| usize::from(t) >= f.code.len()) {
             return fail(at, "jump out of the code");
@@ -55,13 +68,24 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             }
             Op::JumpVariant { a, n, .. } => one(a) && name(n),
             Op::IndexField { f, d, a, i } => one(d) && one(a) && one(i) && name(f.into()),
-            Op::SetPlace { p, a, i, v } => f.places.get(usize::from(p)).is_some_and(|p| {
-                let keys = p.keys();
-                let apart = !(usize::from(i)..usize::from(i) + keys).contains(&usize::from(a));
-                let named =
-                    |s: &Step| matches!(s, Step::Index) || matches!(s, Step::Field(n) if name(*n));
-                one(a) && one(v) && a != v && span(i, keys) && apart && p.0.iter().all(named)
+            Op::SetPlace { p, a, i, v } => place(p.into(), i).is_some_and(|p| {
+                let keys = usize::from(i)..usize::from(i) + p.keys();
+                one(a) && one(v) && a != v && !keys.contains(&usize::from(a))
             }),
+            Op::SourcePart { d, p, i } => one(d) && of_source(p, i),
+            Op::SetSource { p, i, v } => one(v) && of_source(p, i),
+            Op::Read { d: r, n, .. } | Op::Write { a: r, n, .. } | Op::LetGo { a: r, n, .. } => {
+                one(r) && node(n)
+            }
+            Op::Member { d, a, n } => one(d) && one(a) && node(n),
+            Op::Emit { argc, a, n } => span(a, usize::from(argc)) && name(n),
+            Op::EmitMember { argc, a, n } => span(a, usize::from(argc) + 1) && name(n),
+            Op::Closure { count, d, a, n } => one(d) && span(a, usize::from(count)) && name(n),
+            Op::CallValue { argc, d, a } => one(d) && span(a, usize::from(argc) + 1),
+            Op::Construct { argc, d, a, t } => {
+                one(d) && span(a, usize::from(argc)) && usize::from(t) < program.templates
+            }
+            Op::CallMember { d, a, f } => one(d) && params(f).is_some_and(|n| span(a, n + 1)),
             Op::Small { d, .. } => one(d),
             Op::Const { d, k } => one(d) && usize::from(k) < program.consts.len(),
             Op::Drop { a, n } => span(a, usize::from(n)),
@@ -97,15 +121,7 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             }
             Op::ForStart { a } => span(a, 2),
             Op::ForNext { d, a, .. } => one(d) && span(a, 2),
-            Op::Call { d, a, f } => {
-                let f = usize::from(f);
-                f < program.fns.len()
-                    && one(d)
-                    && program
-                        .params
-                        .get(f)
-                        .is_some_and(|&n| span(a, usize::from(n)))
-            }
+            Op::Call { d, a, f } => one(d) && params(f).is_some_and(|n| span(a, n)),
             Op::CallNamed {
                 argc,
                 d,

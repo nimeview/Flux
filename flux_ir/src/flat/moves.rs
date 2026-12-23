@@ -102,6 +102,9 @@ impl Op {
             | Op::Payload { a, .. }
             | Op::PayloadField { a, .. }
             | Op::Unwrap { a, .. }
+            | Op::Write { a, .. }
+            | Op::LetGo { a, .. }
+            | Op::Member { a, .. }
             | Op::Return { a } => span(a, 1),
             Op::Add { a, b, .. }
             | Op::Sub { a, b, .. }
@@ -145,13 +148,30 @@ impl Op {
                 let params = program.params.get(usize::from(f)).copied();
                 span(a, params.map_or(0, usize::from));
             }
-            Op::CallNamed { a, argc, .. } | Op::Library { a, argc, .. } => {
-                span(a, usize::from(argc));
+            Op::CallNamed { a, argc, .. }
+            | Op::Library { a, argc, .. }
+            | Op::Closure { a, count: argc, .. }
+            | Op::Construct { a, argc, .. }
+            | Op::Emit { a, argc, .. } => span(a, usize::from(argc)),
+            Op::CallValue { a, argc, .. } | Op::EmitMember { a, argc, .. } => {
+                span(a, usize::from(argc) + 1);
+            }
+            Op::CallMember { a, f, .. } => {
+                let params = program.params.get(usize::from(f)).copied();
+                span(a, params.map_or(0, usize::from) + 1);
+            }
+            Op::SourcePart { p, i, .. } => {
+                span(i, f.places.get(usize::from(p)).map_or(0, Place::keys));
+            }
+            Op::SetSource { p, i, v } => {
+                span(v, 1);
+                span(i, f.places.get(usize::from(p)).map_or(0, Place::keys));
             }
             Op::Drop { .. }
             | Op::Small { .. }
             | Op::Const { .. }
             | Op::Variant { .. }
+            | Op::Read { .. }
             | Op::Jump { .. } => {}
         }
     }
@@ -194,6 +214,13 @@ impl Op {
             | Op::PayloadField { d, .. }
             | Op::Call { d, .. }
             | Op::CallNamed { d, .. }
+            | Op::Closure { d, .. }
+            | Op::CallValue { d, .. }
+            | Op::Read { d, .. }
+            | Op::SourcePart { d, .. }
+            | Op::Member { d, .. }
+            | Op::Construct { d, .. }
+            | Op::CallMember { d, .. }
             | Op::Library { d, .. } => Some(d),
             // `ForNext` and `Unwrap` write only on one of their paths.
             _ => None,

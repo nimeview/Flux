@@ -38,7 +38,7 @@ fn agree(src: &str, covered: usize) -> String {
 
 #[test]
 fn an_error_crossing_both_vms_has_the_whole_trace() {
-    // `through` calls a closure, so the old VM runs it between two flat ones.
+    // `through` goes through the library and a closure to `deep`.
     let src = "fn deep(n: Int) -> Int {\n    let z = n - 3\n    10 / z\n}\n\
 fn through(n: Int) -> Int {\n    let xs = map([n], |x| deep(x))\n    xs[0]\n}\n\
 fn top() -> Int {\n    let mut i = 0\n    while i < 9 {\n        i += through(i) - through(i) + 1\n    }\n    i\n}\n";
@@ -93,7 +93,7 @@ fn endless_recursion_is_an_error_not_a_crash() {
         2,
     );
     assert!(flat.contains("call depth limit exceeded"), "{flat}");
-    // The two VMs call each other all the way down.
+    // Each level goes through the library, which calls back.
     let mixed = agree(
         "fn f(n: Int) -> Int { g(n + 1) + 1 }\n\
 fn g(n: Int) -> Int { reduce([n], 0, |a, x| a + f(x)) }\n\
@@ -197,23 +197,114 @@ let mut held = [Probe(7)]\n\
 act fn step() { emit Step }\n\
 act fn swap() { held = [first(Probe(1), Probe(2))] }\n\
 act fn top() -> [Int] {\n    log = push(log, 0)\n    log\n}\n";
+    let calls = ["step", "swap", "step", "swap", "step", "top"];
+    assert_eq!(agree_calls(src, &calls)[5], "[7, 1, 1, 0]");
+}
+
+/// Calls `calls` one after another on each VM: the same values and errors.
+/// Everything the program has must be flat.
+fn agree_calls(src: &str, calls: &[&str]) -> Vec<String> {
+    let src = &format!("{IMPORTS}{src}");
     let run = |flat: bool| {
         set_flat_enabled(flat);
-        let src = format!("{IMPORTS}{src}");
-        let compiled = compile_with_mode(source_from("t.fl", &src), ExecutionMode::Vm);
+        let compiled = compile_with_mode(source_from("t.fl", src), ExecutionMode::Vm);
         set_flat_enabled(true);
         let mut executor = match compiled {
             Ok(compiled) => compiled.executor,
-            Err(failed) => panic!("{:?}", failed.diagnostics.errors),
+            Err(failed) => {
+                // An error while the module initializes is one of the results.
+                let shown = format!("{:?}", failed.diagnostics.errors);
+                assert!(shown.contains("untime"), "did not compile:\n{src}\n{shown}");
+                return vec![shown];
+            }
         };
-        for name in ["step", "swap", "step", "swap", "step"] {
-            executor.call(name, &[]).unwrap();
-        }
-        let log = executor.call("top", &[]).unwrap().display_string();
-        (log, executor.flat_functions().0)
+        let (functions, all) = executor.flat_functions();
+        let (bodies, all_bodies) = executor.flat_bodies();
+        let expected = if flat { (all, all_bodies) } else { (0, 0) };
+        assert_eq!((functions, bodies), expected, "\n{src}");
+        let shown = |r: Result<flux_runtime::RuntimeValue, _>| match r {
+            Ok(v) => v.display_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        calls
+            .iter()
+            .map(|name| shown(executor.call(name, &[])))
+            .collect::<Vec<_>>()
     };
-    assert_eq!(run(false), ("[7, 1, 1, 0]".to_string(), 0));
-    assert_eq!(run(true), ("[7, 1, 1, 0]".to_string(), 2));
+    let (old, new) = (run(false), run(true));
+    assert_eq!(old, new, "\n{src}");
+    new
+}
+
+#[test]
+fn closures_outlive_the_function_that_made_them() {
+    let src = "fn adder(k: Int) -> fn(Int) -> Int { |x| x + k }\n\
+fn twice(f: fn(Int) -> Int) -> fn(Int) -> Int { |x| f(f(x)) }\n\
+fn inc(n: Int) -> Int { n + 1 }\n\
+fn apply(f: fn(Int) -> Int, n: Int) -> Int { f(n) }\n\
+fn top() -> (Int, Int, Int, [Int], Int) {\n    let mut k = 5\n    let f = adder(k)\n    k = 100\n    let g = twice(f)\n    let fs = [f, g, inc, |x| x * k]\n    \
+let mut all: [Int] = []\n    for h in fs { all = push(all, h(1)) }\n    \
+let out = (f(1), g(1), apply(inc, 7), all, reduce(map([1, 2, 3], g), 0, |a, b| a * 10 + b))\n    out\n}\n";
+    assert_eq!(agree(src, 6), "(6, 11, 8, [6, 11, 2, 100], 1233)");
+    let failing = "fn div(k: Int) -> fn(Int) -> Int { |x| x / k }\n\
+fn top() -> Int {\n    let f = div(0)\n    1 + f(3)\n}\n";
+    let error = agree(failing, 3);
+    assert!(error.contains("<closure>"), "{error}");
+    let endless =
+        "struct F { f: fn(Int) -> Int }\nfn go(f: fn(Int) -> Int, n: Int) -> Int { f(n) }\n\
+fn down(n: Int) -> Int { go(|x| down(x + 1) + 1, n) }\nfn top() -> Int { down(0) }\n";
+    assert!(agree(endless, 4).contains("call depth limit exceeded"));
+}
+
+#[test]
+fn a_batch_reads_its_own_writes_and_settles_once() {
+    let src = "event Add(n: Int)\nevent Twice(n: Int)\nlet mut xs = [1]\nlet mut log: [Int] = []\n\
+let total = reduce(xs, 0, |a, b| a + b)\nlet big = if total > 5 { total } else { 0 }\n\
+on Add(n) {\n    xs = push(xs, n)\n    xs[0] += total\n    log = push(log, total)\n}\n\
+on Twice(n) {\n    emit Add(n)\n    emit Add(big)\n    log = push(log, 0 - total)\n}\n\
+watch total(old) {\n    log = push(log, old * 1000 + total)\n}\n\
+act fn both() -> Int {\n    emit Twice(2)\n    let before = total\n    xs[len(xs) - 1] = before\n    inner(3)\n    total\n}\n\
+act fn inner(n: Int) { emit Add(n) }\n\
+track fn top() -> ([Int], [Int], Int) {\n    let out = (xs, log, big)\n    out\n}\n";
+    let results = agree_calls(src, &["both", "top", "both", "top"]);
+    assert!(results[1].contains("-"), "{results:?}");
+}
+
+#[test]
+fn a_failed_write_leaves_the_source_as_it_was() {
+    for (stmt, message) in [
+        ("xs[9] = 1", "index out of bounds"),
+        ("xs[9] += 1", "index out of bounds"),
+        ("p.t[k] = 1", "index out of bounds"),
+        ("m[\"z\"] += 1", "key not found"),
+        ("p.n += 9223372036854775807", "integer overflow"),
+        ("xs[0] = xs[k]", "index out of bounds"),
+        ("xs[0] = d", "integer division by zero"),
+    ] {
+        let src = format!(
+            "struct P {{ n: Int, t: [Int] }}\nlet mut xs = [1, 2]\nlet mut k = 5\nlet mut p = P {{ n: 3, t: [4] }}\n\
+let mut m: Map[String, Int] = Map::new()\nlet d = 10 / (k - 7)\n\
+act fn fine() {{ p.t[0] += xs[1]\n m[\"a\"] = p.t[0]\n m[\"a\"] *= 2\n p.n = m[\"a\"] }}\n\
+act fn bad() -> Int {{\n    k = 7\n    {stmt}\n    1\n}}\n\
+track fn top() -> ([Int], P, Map[String, Int]) {{\n    let out = (xs, p, m)\n    out\n}}\n"
+        );
+        let results = agree_calls(&src, &["fine", "top", "bad", "top"]);
+        assert!(results[1].contains("P { n: 12, t: [6] }"), "{results:?}");
+        assert!(results[2].contains(message), "{stmt}: {results:?}");
+        assert!(results[2].contains("at bad (t.fl:"), "{stmt}: {results:?}");
+    }
+}
+
+#[test]
+fn a_changed_parameter_does_not_end_an_instance() {
+    // The caller's argument lives until the call returns, the capture as
+    // long as its closure.
+    let src = "event Step\nlet mut log: [Int] = []\n\
+live fn Probe(id: Int) {\n    pub let mut n = id * 10\n    pub derived m = n + len(log)\n    pub event Set(k: Int)\n    on Set(k) { n = k }\n    on Step { log = push(log, id) }\n    pub act fn bump(by: Int) -> Int {\n        n += by\n        m\n    }\n}\n\
+act fn change(mut p: Probe) -> Int {\n    p = Probe(2)\n    emit Step\n    p.bump(1)\n}\n\
+act fn hold() -> Int {\n    let mut p = Probe(3)\n    let f = || p\n    p = Probe(4)\n    emit Step\n    emit p.Set(7)\n    p.n + f().m\n}\n\
+act fn top() -> [Int] {\n    let mut q = Probe(1)\n    let c = change(mut q)\n    log = push(log, c)\n    log = push(log, hold())\n    emit Step\n    log\n}\n";
+    agree_calls(src, &["top", "top"]);
 }
 
 const SHAPES: &str = "struct Q { x: Int, tags: [String] }\nstruct P { n: Int, q: Q }\n\
@@ -510,19 +601,141 @@ fn top() -> (Int, [Int], [Int], P, [P]) {{ f({a}, {b}) }}\n",
     }
 }
 
+/// Components, closures, and handlers that write, emit, and call.
+fn component_program(g: &mut Gen) -> String {
+    fn int(g: &mut Gen, d: u32, own: bool) -> String {
+        if d == 0 {
+            return match (g.pick(9), own) {
+                (0, true) => "n".into(),
+                (1, true) => "m".into(),
+                (2, true) => "x".into(),
+                (3, _) => "a".into(),
+                (4, _) => "total".into(),
+                (5, _) => "len(cs)".into(),
+                (6, _) => "k".into(),
+                _ => g.pick(5).to_string(),
+            };
+        }
+        let d = d - 1;
+        match g.pick(9) {
+            0 | 1 => {
+                let op = g.of(&["+", "-", "*", "%"]);
+                format!("({} {op} {})", int(g, d, own), int(g, d, own))
+            }
+            2 => format!(
+                "(if {} > {} {{ {} }} else {{ {} }})",
+                int(g, d, own),
+                int(g, d, own),
+                int(g, d, own),
+                int(g, d, own)
+            ),
+            3 => format!(
+                "reduce(map(cs, |c| c.m + {}), 0, |p, q| p + q)",
+                int(g, d, own)
+            ),
+            4 => format!("made({})({})", int(g, d, own), int(g, d, own)),
+            5 => "cs[0].get(k)".into(),
+            6 => format!("cs[{}].n", g.pick(3)),
+            _ => int(g, 0, own),
+        }
+    }
+    fn stmt(g: &mut Gen, own: bool, emits: bool) -> String {
+        match g.pick(12) {
+            0 | 1 if own => format!("n = {}", int(g, 2, own)),
+            2 if own => format!("n += {}", int(g, 1, own)),
+            3 => format!("a = {}", int(g, 2, own)),
+            4 => format!("xs[{}] = {}", g.pick(3), int(g, 1, own)),
+            5 => format!("xs[k % 2] += {}", int(g, 1, own)),
+            6 => format!("if len(cs) < 4 {{ cs = push(cs, C({})) }}", int(g, 1, own)),
+            7 => format!("cs = [cs[0], C({})]", int(g, 0, own)),
+            8 if emits => format!(
+                "if true {{ let c = cs[{}]\n emit c.Set({}) }}",
+                g.pick(2),
+                int(g, 1, own)
+            ),
+            9 if emits => format!("emit Step({})", int(g, 1, own)),
+            10 => format!("log = push(log, cs[0].bump({}))", int(g, 0, own)),
+            _ => format!("log = push(log, {})", int(g, 1, own)),
+        }
+    }
+    let mut out = String::from(
+        "event Step(k: Int)\nevent Go(k: Int)\nlet mut a = 1\nlet mut xs = [1, 2]\nlet mut log: [Int] = []\n\
+fn made(k: Int) -> fn(Int) -> Int { |x| x * 2 - k }\nfn swap(mut c: C) -> C {\n let old = c\n c = C(0)\n old\n}\n",
+    );
+    let (x, m) = (
+        g.pick(4),
+        g.of(&["n + a", "n * 2", "if n > a { n } else { x }", "n + len(xs)"]),
+    );
+    out += &format!(
+        "let mut cs = [C({x}), C(2)]\nlet total = reduce(map(cs, |c| c.m), 0, |p, q| p + q)\n"
+    );
+    let (set, step) = (stmt(g, false, false), stmt(g, true, false));
+    // A component's own names, without what would build components forever.
+    let inside = |s: String| {
+        if s.contains("C(") || s.contains("total") || s.contains("cs") {
+            "n += k".into()
+        } else {
+            s
+        }
+    };
+    let (set, step) = (inside(set), inside(step));
+    out += &format!(
+        "live fn C(x: Int) {{\n pub let mut n = x + 1\n pub derived m = {m}\n pub event Set(k: Int)\n on Set(k) {{\n  n = k\n  {set}\n }}\n on Step(k) {{\n  {step}\n  log = push(log, n)\n }}\n watch m(old) {{ log = push(log, old * 100 + m) }}\n pub track fn get(k: Int) -> Int {{ m - k }}\n pub act fn bump(k: Int) -> Int {{\n  n += k\n  emit Set(m)\n  m\n }}\n}}\n"
+    );
+    let body = |g: &mut Gen, emits| {
+        let n = 1 + g.pick(4);
+        (0..n)
+            .map(|_| format!(" {}\n", stmt(g, false, emits)))
+            .collect::<String>()
+    };
+    out += &format!(
+        "on Go(k) {{\n{}}}\non Step(k) {{\n{}}}\n",
+        body(g, true),
+        body(g, false)
+    );
+    out += "watch total { log = push(log, total) }\n";
+    let k = g.pick(4);
+    out += &format!(
+        "act fn go() -> Int {{\n let k = {k}\n{} emit Go(k)\n let mut one = cs[1]\n let was = swap(mut one)\n cs[1] = was\n total\n}}\n",
+        body(g, true)
+    );
+    out + "track fn top() -> ([Int], [Int], Int, Int) {\n    let out = (log, xs, a, total)\n    out\n}\n"
+}
+
+#[test]
+fn generated_components_behave_the_same_on_both() {
+    let seeds = seeds(200);
+    let (mut fine, mut failed) = (0, 0);
+    for seed in seeds.clone() {
+        let src = component_program(&mut Gen(seed.wrapping_mul(0x9E37_79B9) + 5));
+        let results = agree_calls(&src, &["go", "top", "go", "top"]);
+        if results.last().is_some_and(|r| r.starts_with('(')) {
+            fine += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    let n = seeds.end - seeds.start;
+    assert!(
+        fine * 5 > n && failed * 50 > n,
+        "{fine} fine, {failed} failed"
+    );
+}
+
+/// `FLUX_DIFF_SEEDS` seeds; a long run can be split: `FLUX_DIFF_FIRST` is
+/// its first one.
+fn seeds(default: u64) -> std::ops::Range<u64> {
+    let var = |name: &str| std::env::var(name).ok().and_then(|n| n.parse().ok());
+    let first = var("FLUX_DIFF_FIRST").unwrap_or(0);
+    first..first + var("FLUX_DIFF_SEEDS").unwrap_or(default)
+}
+
 #[test]
 fn generated_programs_give_the_same_on_both() {
-    let seeds: u64 = std::env::var("FLUX_DIFF_SEEDS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(300);
-    // A long run can be split: `FLUX_DIFF_FIRST` is its first seed.
-    let first: u64 = std::env::var("FLUX_DIFF_FIRST")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
+    let all = seeds(300);
+    let seeds = all.end - all.start;
     let (mut values, mut errors) = (0, 0);
-    for seed in first..first + seeds {
+    for seed in all {
         let src = Gen(seed.wrapping_mul(0x9E37_79B9) + 1).program();
         // Every function.
         if agree(&src, 7).starts_with("runtime error") {

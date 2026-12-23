@@ -217,7 +217,10 @@ fn emit_expr(expr: &HirExpr, program: &HirProgram, code: &mut Vec<Inst>) {
             // `a.f(x)`, now `f(a, x)`: the component's function on instance `a`.
             if !program.member_calls.is_empty() && program.member_calls.contains(span) {
                 if let HirExpr::Ident { symbol, .. } = callee.as_ref() {
-                    if let Some(name) = runtime_symbol_name(program, symbol) {
+                    // The tuple that gives a `mut` parameter back has the span
+                    // of the call it holds.
+                    let name = runtime_symbol_name(program, symbol);
+                    if let Some(name) = name.filter(|n| n.starts_with("__live_")) {
                         for arg in args {
                             emit_expr(arg, program, code);
                         }

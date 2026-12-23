@@ -5,13 +5,15 @@
 //! `locals + hidden + j`, but reading a local or a constant emits nothing
 //! until the value is used.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use flux_value::{Name, Names};
 
 use super::moves::move_last_uses;
-use super::{Arith, Bits, Cmp, FlatFn, FlatProgram, Op, Place, Reg, Shape, Step, Variant, Wrap};
-use crate::{CompiledFunction, CompiledProgram, Inst, IrStmt, IrValue, PlaceOp, PlaceStep};
+use super::{
+    Arith, Bits, Bodies, Cmp, FlatFn, FlatProgram, Node, Op, Place, Reg, Shape, Step, Variant, Wrap,
+};
+use crate::{CompiledProgram, Inst, IrStmt, IrValue, NodeKind, PlaceOp, PlaceStep};
 use crate::{SourceLoc, StmtBlock};
 
 /// The function needs the tree-walking VM.
@@ -19,12 +21,16 @@ struct Unsupported;
 
 type Result<T = ()> = std::result::Result<T, Unsupported>;
 
-/// Compiles every function it can; the others are `None`.
+/// Compiles every function and every other body it can; the others are `None`.
 pub fn compile(program: &CompiledProgram) -> FlatProgram {
-    let mut out = FlatProgram::default();
+    let mut out = FlatProgram {
+        nodes: program.nodes.len(),
+        templates: program.templates.len(),
+        ..Default::default()
+    };
     // A later function of the same name replaces an earlier one, as in the
     // executor's table.
-    let ids: HashMap<&str, usize> = program
+    let functions: HashMap<&str, usize> = program
         .functions
         .iter()
         .enumerate()
@@ -35,11 +41,81 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
         .iter()
         .map(|f| u16::try_from(f.params.len()).unwrap_or(u16::MAX))
         .collect();
-    let mut tables = Tables::default();
-    for f in &program.functions {
-        let compiled = compile_fn(f, program, &ids, &mut tables);
-        out.fns.push(compiled.ok());
+    let members: HashSet<usize> = program
+        .templates
+        .iter()
+        .flat_map(|t| t.nodes.iter().copied())
+        .collect();
+    let member_events: HashSet<&str> = program
+        .templates
+        .iter()
+        .flat_map(|t| t.events.iter().map(String::as_str))
+        .collect();
+    let mut nodes = HashMap::new();
+    for (at, node) in program.nodes.iter().enumerate() {
+        if member_events.contains(node.name.as_str()) {
+            continue;
+        }
+        if let Ok(n) = u16::try_from(at) {
+            let own = members.contains(&at);
+            nodes.insert(node.name.as_str(), Node { own, n });
+        }
     }
+    let scope = Scope {
+        program,
+        functions,
+        nodes,
+    };
+    let mut tables = Tables::default();
+    let mut add = |name: &str, params: usize, keeps_args: bool, code: Code<'_>| {
+        if matches!(code, Code::None) {
+            out.fns.push(None);
+            return out.fns.len();
+        }
+        let body = Body {
+            name,
+            params,
+            keeps_args,
+            code,
+        };
+        out.fns.push(body.compile(&scope, &mut tables).ok());
+        out.fns.len()
+    };
+    let mut at = 0;
+    for f in &program.functions {
+        at = add(&f.name, f.params.len(), false, Code::Stmts(&f.body));
+    }
+    let mut bodies = Bodies {
+        nodes: at,
+        ..Default::default()
+    };
+    for node in &program.nodes {
+        let code = match node.kind {
+            NodeKind::Derived => Code::Expr(&node.code),
+            _ => Code::None,
+        };
+        at = add(&node.name, 0, true, code);
+    }
+    bodies.watches = at;
+    for w in &program.watches {
+        let prev = usize::from(w.prev.is_some());
+        at = add("watch", prev, true, Code::Stmts(&w.body));
+    }
+    bodies.handlers = at;
+    for h in &program.on_handlers {
+        at = add(&h.event, h.params.len(), true, Code::Stmts(&h.body));
+    }
+    bodies.init = at;
+    for stmt in &program.init_stmts {
+        at = add("init", 0, true, Code::One(stmt));
+    }
+    for template in &program.templates {
+        bodies.templates.push(at);
+        for stmt in &template.init_stmts {
+            at = add(&template.name, 0, true, Code::One(stmt));
+        }
+    }
+    out.bodies = bodies;
     out.consts = tables.consts;
     for f in out.fns.iter_mut().flatten() {
         let hint = |name: &Name| {
@@ -66,6 +142,29 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
         out.fns = fns;
     }
     out
+}
+
+/// What a global name can mean.
+struct Scope<'a> {
+    program: &'a CompiledProgram,
+    functions: HashMap<&'a str, usize>,
+    nodes: HashMap<&'a str, Node>,
+}
+
+enum Code<'a> {
+    None,
+    Stmts(&'a StmtBlock),
+    /// One statement, whose place in the source is not known.
+    One(&'a IrStmt),
+    Expr(&'a [Inst]),
+}
+
+struct Body<'a> {
+    name: &'a str,
+    params: usize,
+    /// Who runs it holds its arguments until it ends.
+    keeps_args: bool,
+    code: Code<'a>,
 }
 
 /// What functions share, built up as they are compiled.
@@ -124,67 +223,90 @@ impl Tables {
     }
 }
 
-fn compile_fn(
-    f: &CompiledFunction,
-    program: &CompiledProgram,
-    ids: &HashMap<&str, usize>,
-    tables: &mut Tables,
-) -> Result<FlatFn> {
-    // An `act fn` call is a batch of its own.
-    if f.act {
-        return Err(Unsupported);
-    }
-    let params = u16::try_from(f.params.len()).map_err(|_| Unsupported)?;
-    let mut locals = u32::from(params);
-    count_locals(&f.body, &mut locals);
-    let locals = u16::try_from(locals).map_err(|_| Unsupported)?;
-    // Which locals may hold a shared value is known only at the end, yet
-    // decides what a read of one gives: repeat until nothing is added.
-    let mut shared: BTreeSet<Reg> = (0..params).collect();
-    loop {
-        let known = shared.len();
-        let mut cx = Compiler {
-            program,
-            ids,
-            tables,
-            params,
-            locals,
-            hidden: 0,
-            regs: locals,
-            shared,
-            stack: Vec::new(),
-            code: Vec::new(),
-            names: Vec::new(),
-            places: Vec::new(),
-            locs: Vec::new(),
-            loc: None,
-            label: 0,
-            bound: Bound {
-                dead: false,
-                slots: (0..locals).map(|s| s < params).collect(),
-            },
-            loops: Vec::new(),
-            alias: HashMap::new(),
-        };
-        cx.tail_stmts(&f.body)?;
-        if u16::try_from(cx.code.len()).is_err() {
-            return Err(Unsupported);
+impl Body<'_> {
+    fn compile(&self, scope: &Scope<'_>, tables: &mut Tables) -> Result<FlatFn> {
+        let params = u16::try_from(self.params).map_err(|_| Unsupported)?;
+        let mut locals = u32::from(params);
+        match self.code {
+            Code::Stmts(block) => count_locals(block, &mut locals),
+            Code::One(stmt) => count_locals(std::slice::from_ref(stmt), &mut locals),
+            Code::Expr(code) => count_code(code, &mut locals),
+            Code::None => return Err(Unsupported),
         }
-        if cx.shared.len() == known {
-            return Ok(FlatFn {
-                name: f.name.clone(),
+        let slots = u16::try_from(locals).map_err(|_| Unsupported)?;
+        // The caller of a function keeps its arguments until it returns, and
+        // an instance's end is visible: a parameter that is written is kept
+        // in a local of its own.
+        let keep = !self.keeps_args && !scope.program.templates.is_empty();
+        // Which locals may hold a shared value, and which parameters are
+        // written, is known only at the end, yet decides what a read of one
+        // gives: repeat until nothing is added.
+        let mut shared: BTreeSet<Reg> = (0..params).collect();
+        let mut written: BTreeSet<Reg> = BTreeSet::new();
+        loop {
+            let known = (shared.len(), written.len());
+            let kept = if keep { written.len() as u16 } else { 0 };
+            let locals = slots.checked_add(kept).ok_or(Unsupported)?;
+            let mut cx = Compiler {
+                scope,
+                tables,
                 params,
                 locals,
-                regs: cx.regs,
-                code: cx.code,
-                names: cx.names,
-                hints: Vec::new(),
-                places: cx.places,
-                locs: cx.locs,
-                release: cx.shared.into_iter().collect(),
-            });
+                hidden: 0,
+                regs: locals,
+                shared,
+                fixed: (0..params).filter(|p| !written.contains(p)).collect(),
+                written,
+                stack: Vec::new(),
+                code: Vec::new(),
+                names: Vec::new(),
+                places: Vec::new(),
+                locs: Vec::new(),
+                loc: None,
+                label: 0,
+                bound: Bound {
+                    dead: false,
+                    slots: (0..locals).map(|s| s < params).collect(),
+                },
+                loops: Vec::new(),
+                alias: HashMap::new(),
+            };
+            if keep {
+                let from: Vec<Reg> = cx.written.iter().copied().collect();
+                for (d, a) in (slots..).zip(from) {
+                    cx.shared.insert(d);
+                    cx.emit(Op::Copy { d, a });
+                }
+            }
+            match self.code {
+                Code::Stmts(block) => cx.tail_stmts(block)?,
+                Code::One(stmt) => {
+                    cx.stmt(stmt)?;
+                    cx.tail_stmts(&StmtBlock::default())?;
+                }
+                Code::Expr(code) => cx.tail_expr(code)?,
+                Code::None => return Err(Unsupported),
+            }
+            if u16::try_from(cx.code.len()).is_err() {
+                return Err(Unsupported);
+            }
+            if (cx.shared.len(), cx.written.len()) == known {
+                return Ok(FlatFn {
+                    name: self.name.to_string(),
+                    params,
+                    locals,
+                    regs: cx.regs,
+                    code: cx.code,
+                    names: cx.names,
+                    hints: Vec::new(),
+                    places: cx.places,
+                    locs: cx.locs,
+                    release: cx.shared.into_iter().collect(),
+                });
+            }
+            shared = cx.shared;
+            written = cx.written;
         }
-        shared = cx.shared;
     }
 }
 
@@ -243,8 +365,7 @@ struct Loop {
 }
 
 struct Compiler<'a> {
-    program: &'a CompiledProgram,
-    ids: &'a HashMap<&'a str, usize>,
+    scope: &'a Scope<'a>,
     tables: &'a mut Tables,
     params: u16,
     locals: u16,
@@ -252,6 +373,10 @@ struct Compiler<'a> {
     hidden: u16,
     regs: u16,
     shared: BTreeSet<Reg>,
+    /// The parameters something writes, as far as seen.
+    written: BTreeSet<Reg>,
+    /// The parameters nothing was seen to write when this pass began.
+    fixed: BTreeSet<Reg>,
     stack: Vec<Operand>,
     code: Vec<Op>,
     names: Vec<Name>,
@@ -284,13 +409,13 @@ impl Compiler<'_> {
         u16::try_from(at).map_err(|_| Unsupported)
     }
 
-    fn place(&mut self, place: Place) -> Result<u8> {
+    fn place(&mut self, place: Place) -> Result<u16> {
         let at = self.places.iter().position(|p| *p == place);
         let at = at.unwrap_or_else(|| {
             self.places.push(place);
             self.places.len() - 1
         });
-        u8::try_from(at).map_err(|_| Unsupported)
+        u16::try_from(at).map_err(|_| Unsupported)
     }
 
     /// The temporary the next operand pushed will own.
@@ -379,6 +504,7 @@ impl Compiler<'_> {
             | Op::Payload { a, .. }
             | Op::PayloadField { a, .. }
             | Op::IsVariant { a, .. }
+            | Op::Member { a, .. }
             | Op::Len { a, .. }
                 if *a == from =>
             {
@@ -419,6 +545,13 @@ impl Compiler<'_> {
             | Op::Call { d, .. }
             | Op::Library { d, .. }
             | Op::CallNamed { d, .. }
+            | Op::Closure { d, .. }
+            | Op::CallValue { d, .. }
+            | Op::Read { d, .. }
+            | Op::SourcePart { d, .. }
+            | Op::Member { d, .. }
+            | Op::Construct { d, .. }
+            | Op::CallMember { d, .. }
                 if *d == from =>
             {
                 *d = to;
@@ -494,13 +627,12 @@ impl Compiler<'_> {
     }
 
     fn before_write(&mut self, slot: Reg) -> Result {
-        // The caller of a function keeps its arguments until it returns, and
-        // an instance's end is visible.
-        if slot < self.params && !self.program.templates.is_empty() {
-            return Err(Unsupported);
+        // A parameter may have a second name only if nothing writes it: if
+        // something does after all, the next pass gives it none.
+        if slot < self.params {
+            self.written.insert(slot);
         }
-        // Parameters are not assigned, which is why one can have two names.
-        if self.alias.values().any(|&p| p == slot) || self.alias.contains_key(&slot) {
+        if self.alias.contains_key(&slot) {
             return Err(Unsupported);
         }
         self.settle(|o| matches!(o, Operand::Local(s) if s == slot));
@@ -761,7 +893,7 @@ impl Compiler<'_> {
             Inst::BindLocal { slot, name } => {
                 let value = self.pop()?;
                 match value {
-                    Operand::Local(p) if p < self.params && name.starts_with(MATCH) => {
+                    Operand::Local(p) if self.fixed.contains(&p) && name.starts_with(MATCH) => {
                         let slot = self.slot(*slot)?;
                         self.alias.insert(slot, p);
                         self.bound.slots[usize::from(slot)] = true;
@@ -932,7 +1064,51 @@ impl Compiler<'_> {
                 }
             },
             Inst::Call { name, argc } => self.call(name, *argc)?,
-            _ => return Err(Unsupported),
+            Inst::Load(name) | Inst::Take(name) => self.global(name)?,
+            Inst::MakeClosure { name, captures } => {
+                let count = u8::try_from(*captures).map_err(|_| Unsupported)?;
+                let n = self.name(name)?;
+                let a = self.gather(*captures)?;
+                let d = self.push_temp(false)?;
+                self.emit(Op::Closure { count, d, a, n });
+            }
+            Inst::CallValue { argc } => {
+                let n = u8::try_from(*argc).map_err(|_| Unsupported)?;
+                let a = self.gather(argc + 1)?;
+                let d = self.push_temp(false)?;
+                self.emit(Op::CallValue { argc: n, d, a });
+            }
+            Inst::CallOnSource { name, argc, source } => {
+                let from = self.stack.len().checked_sub(*argc).ok_or(Unsupported)?;
+                let Node { own, n } = self.node(source)?;
+                // Always a temporary: reading a source gives one.
+                if let Some(&Operand::Temp { reg: a, .. }) = self.stack.get(from) {
+                    self.emit(Op::LetGo { own, a, n });
+                }
+                self.call(name, *argc)?;
+            }
+            Inst::Member(name) => {
+                let Node { n, .. } = self.node(name)?;
+                self.unary(false, |d, a| Op::Member { d, a, n })?;
+            }
+            Inst::Construct { template, argc } => {
+                let t = u16::try_from(*template).map_err(|_| Unsupported)?;
+                let n = u8::try_from(*argc).map_err(|_| Unsupported)?;
+                let a = self.gather(*argc)?;
+                let d = self.push_temp(false)?;
+                self.emit(Op::Construct { argc: n, d, a, t });
+            }
+            Inst::CallMember { name, argc } => {
+                let f = self.function(name, argc.checked_sub(1).ok_or(Unsupported)?)?;
+                let a = self.gather(*argc)?;
+                let d = self.push_temp(false)?;
+                self.emit(Op::CallMember { d, a, f });
+            }
+            Inst::Select => return Err(Unsupported),
+            // `comparison` has taken these.
+            Inst::CmpEq | Inst::CmpNe | Inst::CmpLt | Inst::CmpLe | Inst::CmpGt | Inst::CmpGe => {
+                return Err(Unsupported)
+            }
         }
         Ok(())
     }
@@ -941,12 +1117,39 @@ impl Compiler<'_> {
         self.binary(true, |d, a, b| Op::Bits { op, d, a, b })
     }
 
+    fn node(&self, name: &str) -> Result<Node> {
+        self.scope.nodes.get(name).copied().ok_or(Unsupported)
+    }
+
+    /// The number of the user function `name`, which takes `argc` arguments.
+    fn function(&self, name: &str, argc: usize) -> Result<u16> {
+        let f = *self.scope.functions.get(name).ok_or(Unsupported)?;
+        if self.scope.program.functions[f].params.len() != argc {
+            return Err(Unsupported);
+        }
+        u16::try_from(f).map_err(|_| Unsupported)
+    }
+
+    /// Reads a name that is not a local: a reactive value, or a function,
+    /// whose value is its name.
+    fn global(&mut self, name: &str) -> Result {
+        if let Ok(Node { own, n }) = self.node(name) {
+            let d = self.push_temp(false)?;
+            self.emit(Op::Read { own, d, n });
+            return Ok(());
+        }
+        if !self.scope.functions.contains_key(name) && !flux_std::is_builtin_fn(name) {
+            return Err(Unsupported);
+        }
+        let k = self.tables.constant(&IrValue::String(name.to_string()))?;
+        self.next()?;
+        self.stack.push(Operand::Const { k, plain: false });
+        Ok(())
+    }
+
     fn call(&mut self, name: &str, argc: usize) -> Result {
-        if let Some(&f) = self.ids.get(name) {
-            if self.program.functions[f].params.len() != argc {
-                return Err(Unsupported);
-            }
-            let f = u16::try_from(f).map_err(|_| Unsupported)?;
+        if self.scope.functions.contains_key(name) {
+            let f = self.function(name, argc)?;
             let a = self.gather(argc)?;
             let d = self.push_temp(false)?;
             self.emit(Op::Call { d, a, f });
@@ -1041,7 +1244,11 @@ impl Compiler<'_> {
         }
         self.put(*base, at);
         for (field, v) in values {
-            let p = self.place(Place(vec![Step::Field(field)]))?;
+            let p = self.place(Place {
+                steps: vec![Step::Field(field)],
+                source: None,
+            })?;
+            let p = u8::try_from(p).map_err(|_| Unsupported)?;
             self.emit(Op::SetPlace { p, a: at, i: at, v });
         }
         self.stack.truncate(from);
@@ -1247,8 +1454,54 @@ impl Compiler<'_> {
                 self.bound.dead = true;
                 Ok(())
             }
-            _ => Err(Unsupported),
+            IrStmt::Assign {
+                target,
+                slot: None,
+                expr,
+            } => {
+                let Node { own, n } = self.node(target)?;
+                let value = self.expr(expr)?;
+                let at = self.next()?;
+                let a = self.reg(value, at);
+                self.emit(Op::Write { own, a, n });
+                Ok(())
+            }
+            IrStmt::AssignPlace {
+                target,
+                slot: None,
+                path,
+                op,
+                expr,
+            } => {
+                let source = self.node(target)?;
+                self.assign_part(Whole::Source(source), path, *op, expr)
+            }
+            IrStmt::Emit { event, args } => {
+                let argc = u8::try_from(args.len()).map_err(|_| Unsupported)?;
+                let n = self.name(event)?;
+                let a = self.values(args)?;
+                self.emit(Op::Emit { argc, a, n });
+                Ok(())
+            }
+            IrStmt::EmitMember { event, args } => {
+                let argc = args.len().checked_sub(1).ok_or(Unsupported)?;
+                let argc = u8::try_from(argc).map_err(|_| Unsupported)?;
+                let n = self.name(event)?;
+                let a = self.values(args)?;
+                self.emit(Op::EmitMember { argc, a, n });
+                Ok(())
+            }
         }
+    }
+
+    /// Computes `args` in order into registers side by side.
+    fn values(&mut self, args: &[Vec<Inst>]) -> Result<Reg> {
+        for code in args {
+            let value = self.expr(code)?;
+            self.next()?;
+            self.stack.push(value);
+        }
+        self.gather(args.len())
     }
 
     fn begin_loop(&mut self) -> Result {
@@ -1284,7 +1537,11 @@ impl Compiler<'_> {
         // `x = push(x, v)`: in the local itself.
         if let [Inst::TakeLocal { slot: from, .. }, value @ .., Inst::Call { name, argc: 2 }] = code
         {
-            if *from == slot && name == "push" && !self.ids.contains_key("push") && !writes(value) {
+            if *from == slot
+                && name == "push"
+                && !self.scope.functions.contains_key("push")
+                && !writes(value)
+            {
                 let a = self.read_local(slot)?;
                 self.before_write(a)?;
                 let v = self.expr(value)?;
@@ -1302,12 +1559,11 @@ impl Compiler<'_> {
     /// `p.x = v`, `grid[i][j] = v`, `xs[i].n += v`: a place of several steps.
     fn assign_part(
         &mut self,
-        slot: u32,
+        whole: Whole,
         path: &[PlaceStep],
         op: Option<PlaceOp>,
         expr: &[Inst],
     ) -> Result {
-        let a = self.read_local(slot)?;
         let height = self.stack.len();
         // The indices in order, each evaluated once, in registers side by
         // side; one alone can stay in its variable.
@@ -1331,10 +1587,28 @@ impl Compiler<'_> {
                 }
             }
         }
+        let source = match whole {
+            Whole::Source(node) => Some(node),
+            Whole::Local(_) => None,
+        };
+        let p = self.place(Place {
+            steps: steps.clone(),
+            source,
+        })?;
         if let Some(op) = op {
             // The old part is read before the value is computed.
             let keys = self.stack[height..].to_vec();
-            self.read_part(a, &steps, &keys)?;
+            match whole {
+                Whole::Local(a) => self.read_part(a, &steps, &keys)?,
+                Whole::Source(_) => {
+                    let d = self.push_temp(false)?;
+                    let i = match keys.first() {
+                        Some(Operand::Local(r) | Operand::Temp { reg: r, .. }) => *r,
+                        _ => d,
+                    };
+                    self.emit(Op::SourcePart { d, p, i });
+                }
+            }
             let value = self.expr(expr)?;
             self.stack.push(value);
             self.arith(place_op(op))?;
@@ -1351,10 +1625,17 @@ impl Compiler<'_> {
             _ => v,
         };
         self.stack.truncate(height);
-        self.before_write(a)?;
-        self.shared.insert(a);
-        let p = self.place(Place(steps))?;
-        self.emit(Op::SetPlace { p, a, i, v });
+        match whole {
+            Whole::Local(a) => {
+                self.before_write(a)?;
+                self.shared.insert(a);
+                let p = u8::try_from(p).map_err(|_| Unsupported)?;
+                self.emit(Op::SetPlace { p, a, i, v });
+            }
+            Whole::Source(_) => {
+                self.emit(Op::SetSource { p, i, v });
+            }
+        }
         Ok(())
     }
 
@@ -1411,10 +1692,10 @@ impl Compiler<'_> {
         op: Option<PlaceOp>,
         expr: &[Inst],
     ) -> Result {
-        let [PlaceStep::Index(index)] = path else {
-            return self.assign_part(slot, path, op, expr);
-        };
         let a = self.read_local(slot)?;
+        let [PlaceStep::Index(index)] = path else {
+            return self.assign_part(Whole::Local(a), path, op, expr);
+        };
         let index = self.expr(index)?;
         self.stack.push(index);
         if let Some(op) = op {
@@ -1459,6 +1740,13 @@ impl Compiler<'_> {
         self.emit(Op::SetIndex { a, i, v });
         Ok(())
     }
+}
+
+/// What a place is a part of.
+#[derive(Clone, Copy)]
+enum Whole {
+    Local(Reg),
+    Source(Node),
 }
 
 /// How the local that holds what a `match` looks at is called, followed by

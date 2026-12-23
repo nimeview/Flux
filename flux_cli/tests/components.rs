@@ -33,6 +33,15 @@ fn both_files(files: &[(&str, &str)]) -> (Option<i32>, String, String) {
         &["run", "--jit", "--no-cache", "--quiet", "main.fl"],
     );
     assert_eq!(vm, jit, "{}", files[0].1);
+    let old = Command::new(env!("CARGO_BIN_EXE_flux"))
+        .args(["run", "--vm", "--no-cache", "--quiet", "main.fl"])
+        .env("FLUX_OLD_VM", "1")
+        .current_dir(dir.path())
+        .output()
+        .expect("spawn flux");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let old = (old.status.code(), text(&old.stdout), text(&old.stderr));
+    assert_eq!(vm, old, "the old VM differs on\n{}", files[0].1);
     vm
 }
 
@@ -734,4 +743,14 @@ fn check_rejects_a_cycle_through_a_member() {
             "{cmd}: {stderr}"
         );
     }
+}
+
+#[test]
+fn a_member_call_can_be_the_value_of_a_function_with_a_mut_parameter() {
+    prints(
+        "import io { println }\nlive fn C(x: Int) {\n    pub let mut n = x\n    pub act fn bump(k: Int) -> Int {\n        n += k\n        n\n    }\n}\n\
+act fn change(mut c: C) -> Int {\n    c = C(5)\n    c.bump(2)\n}\n\
+fn main() {\n    let mut c = C(1)\n    let n = change(mut c)\n    println(\"{n} {snap(c.n)}\")\n}\n",
+        "7 7\n",
+    );
 }

@@ -11,32 +11,20 @@ use crate::vm::{
 
 use flux_value::NumOp;
 
+use super::flat::FlatStack;
 use super::values::{
     arith_binop, cmp, display_fn_name, eq_binop, extract_variant_payload, index_value, to_runtime,
     variant_tag_eq,
 };
 use super::{Executor, FlowControl, Function, Locals};
 
-/// A function value: a function's name, or a closure with its captures.
-struct Callback {
-    function: String,
-    captured: Vec<RuntimeValue>,
-}
-
-impl Callback {
-    fn of(value: &RuntimeValue) -> Option<Self> {
-        match value {
-            RuntimeValue::String(name) => Some(Self {
-                function: name.to_string(),
-                captured: Vec::new(),
-            }),
-            RuntimeValue::Closure(closure) => Some(Self {
-                function: closure.function.clone(),
-                captured: closure.captured.clone(),
-            }),
-            _ => None,
-        }
-    }
+/// A function value, found once and then called any number of times.
+pub(super) struct Callback<'a> {
+    name: &'a str,
+    /// A closure's captures, which its function takes after its own parameters.
+    captured: &'a [RuntimeValue],
+    /// Its flat code's number, if it has any, and registers to run it on.
+    flat: Option<(usize, FlatStack)>,
 }
 
 impl Executor {
@@ -261,12 +249,13 @@ impl Executor {
                 Inst::CallValue { argc } => {
                     let args = stack.split_off(stack.len().saturating_sub(*argc));
                     let callee = stack_pop(stack, "CallValue function");
-                    let Some(callback) = Callback::of(&callee) else {
+                    let Some(mut callback) = self.callback(&callee, args.len()) else {
                         debug_assert_vm(false, &format!("CallValue: not a function: {callee:?}"));
                         self.raise(flux_value::ArithError::Internal);
                         return RuntimeValue::Unit;
                     };
-                    let result = self.call_callback(&callback, &args);
+                    let result = self.call_callback(&mut callback, &args);
+                    self.done_with(callback);
                     if self.trap.is_some() || self.pending_flow.is_some() {
                         return RuntimeValue::Unit;
                     }
@@ -421,7 +410,7 @@ impl Executor {
                     let captured = stack.split_off(start);
                     stack.push(RuntimeValue::Closure(std::sync::Arc::new(
                         flux_value::ClosureValue {
-                            function: name.clone(),
+                            function: name.as_str().into(),
                             captured,
                         },
                     )));
@@ -486,9 +475,12 @@ impl Executor {
 
     /// Empties source `name` if it holds the same array or map as `arg`.
     fn release_source(&mut self, name: &str, arg: Option<&RuntimeValue>) {
-        let Some(id) = self.resolve_node(name) else {
-            return;
-        };
+        if let Some(id) = self.resolve_node(name) {
+            self.let_go(id, arg);
+        }
+    }
+
+    pub(super) fn let_go(&mut self, id: crate::graph::NodeId, arg: Option<&RuntimeValue>) {
         let held = &mut self.graph.nodes[id.0 as usize].value;
         let same = match (&*held, arg) {
             (RuntimeValue::Array(a), Some(RuntimeValue::Array(b))) => std::sync::Arc::ptr_eq(a, b),
@@ -500,7 +492,7 @@ impl Executor {
         }
     }
 
-    fn unbound(&mut self, name: &str) -> RuntimeValue {
+    pub(super) fn unbound(&mut self, name: &str) -> RuntimeValue {
         debug_assert_vm(false, &format!("unbound name `{name}` at runtime"));
         self.raise(flux_value::ArithError::Internal);
         if let Some(trap) = self.trap.as_mut() {
@@ -510,15 +502,60 @@ impl Executor {
         RuntimeValue::Unit
     }
 
-    fn call_callback(&mut self, callback: &Callback, args: &[RuntimeValue]) -> RuntimeValue {
-        if callback.captured.is_empty() {
-            return self.call_function(&callback.function, args);
+    /// The function that `value` is, ready to be called with `argc` arguments.
+    pub(super) fn callback<'a>(
+        &mut self,
+        value: &'a RuntimeValue,
+        argc: usize,
+    ) -> Option<Callback<'a>> {
+        let (name, captured) = match value {
+            RuntimeValue::String(name) => (name.as_str(), &[][..]),
+            RuntimeValue::Closure(closure) => (&*closure.function, &closure.captured[..]),
+            _ => return None,
+        };
+        let flat = self
+            .functions
+            .get(name)
+            .filter(|f| self.flat.has(f.index) && f.params.len() == argc + captured.len())
+            .map(|f| f.index);
+        Some(Callback {
+            name,
+            captured,
+            flat: flat.map(|index| (index, self.flat_stacks.pop().unwrap_or_default())),
+        })
+    }
+
+    /// Keeps what `callback` ran on for the next one.
+    fn done_with(&mut self, callback: Callback<'_>) {
+        if let Some((_, stack)) = callback.flat {
+            self.keep_flat_stack(stack);
         }
-        // A closure's function takes its captures after its own parameters.
+    }
+
+    pub(super) fn call_callback(
+        &mut self,
+        callback: &mut Callback<'_>,
+        args: &[RuntimeValue],
+    ) -> RuntimeValue {
+        if let Some((index, stack)) = &mut callback.flat {
+            if self.calls_here(&self.flat, *index) {
+                if self.call_depth >= flux_value::MAX_CALL_DEPTH {
+                    self.raise(flux_value::ArithError::CallDepthExceeded);
+                    return RuntimeValue::Unit;
+                }
+                self.call_depth += 1;
+                let value = self.run_flat_on(stack, *index, args, callback.captured);
+                self.call_depth -= 1;
+                return value;
+            }
+        }
+        if callback.captured.is_empty() {
+            return self.call_function(callback.name, args);
+        }
         let mut all = Vec::with_capacity(args.len() + callback.captured.len());
         all.extend_from_slice(args);
-        all.extend_from_slice(&callback.captured);
-        self.call_function(&callback.function, &all)
+        all.extend_from_slice(callback.captured);
+        self.call_function(callback.name, &all)
     }
 
     pub(crate) fn call_function(&mut self, name: &str, args: &[RuntimeValue]) -> RuntimeValue {
@@ -531,106 +568,8 @@ impl Executor {
         }
         // Higher-order builtins are handled here so they can invoke user functions/closures.
         if flux_std::is_hof(name) {
-            return match name {
-                "map" => {
-                    let arr = match args.first() {
-                        Some(RuntimeValue::Array(a)) => a.clone(),
-                        other => {
-                            debug_assert_vm(
-                                false,
-                                &format!("map: expected Array as first argument, got {other:?}"),
-                            );
-                            return RuntimeValue::Unit;
-                        }
-                    };
-                    let Some(callback) = args.get(1).and_then(Callback::of) else {
-                        debug_assert_vm(
-                            false,
-                            &format!(
-                                "map: expected a function as second argument, got {:?}",
-                                args.get(1)
-                            ),
-                        );
-                        return RuntimeValue::Array(arr);
-                    };
-                    let mut result = Vec::with_capacity(arr.len());
-                    for item in arr.iter() {
-                        result.push(self.call_callback(&callback, std::slice::from_ref(item)));
-                        // A failure (or `exit`) stops the loop: no later call runs.
-                        if self.trap.is_some() {
-                            return RuntimeValue::Unit;
-                        }
-                    }
-                    RuntimeValue::array(result)
-                }
-                "filter" => {
-                    let arr = match args.first() {
-                        Some(RuntimeValue::Array(a)) => a.clone(),
-                        other => {
-                            debug_assert_vm(
-                                false,
-                                &format!("filter: expected Array as first argument, got {other:?}"),
-                            );
-                            return RuntimeValue::Unit;
-                        }
-                    };
-                    let callback = match args.get(1).and_then(Callback::of) {
-                        Some(callback) => callback,
-                        None => {
-                            let filtered = arr
-                                .iter()
-                                .filter(|v| match v {
-                                    RuntimeValue::Bool(b) => *b,
-                                    v if v.as_int().is_some() => v.as_int().unwrap() != 0,
-                                    _ => false,
-                                })
-                                .cloned()
-                                .collect();
-                            return RuntimeValue::array(filtered);
-                        }
-                    };
-                    let mut result = Vec::new();
-                    for item in arr.iter() {
-                        let keep = self
-                            .call_callback(&callback, std::slice::from_ref(item))
-                            .as_bool()
-                            .unwrap_or(false);
-                        if self.trap.is_some() {
-                            return RuntimeValue::Unit;
-                        }
-                        if keep {
-                            result.push(item.clone());
-                        }
-                    }
-                    RuntimeValue::array(result)
-                }
-                "reduce" => {
-                    let arr = match args.first() {
-                        Some(RuntimeValue::Array(a)) => a.clone(),
-                        other => {
-                            debug_assert_vm(
-                                false,
-                                &format!("reduce: expected Array as first argument, got {other:?}"),
-                            );
-                            return RuntimeValue::Unit;
-                        }
-                    };
-                    let Some(callback) = args.get(2).and_then(Callback::of) else {
-                        debug_assert_vm(false, "reduce: expected a function as third argument");
-                        return RuntimeValue::Unit;
-                    };
-                    let init = args.get(1).cloned().unwrap_or(RuntimeValue::Unit);
-                    let mut acc = init;
-                    for item in arr.iter() {
-                        acc = self.call_callback(&callback, &[acc, item.clone()]);
-                        if self.trap.is_some() {
-                            return RuntimeValue::Unit;
-                        }
-                    }
-                    acc
-                }
-                _ => self.call_method_hof(name, args),
-            };
+            // Room for the calls it makes, checked once for all of them.
+            return stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.call_hof(name, args));
         }
 
         if let Some(host_name) = name.strip_prefix(flux_ir::EXTERN_PREFIX) {
@@ -653,6 +592,125 @@ impl Executor {
             &format!("call to undefined function `{name}` at runtime"),
         );
         RuntimeValue::Unit
+    }
+
+    /// Calls a library function that takes a function.
+    fn call_hof(&mut self, name: &str, args: &[RuntimeValue]) -> RuntimeValue {
+        let (at, argc) = if name == "reduce" { (2, 2) } else { (1, 1) };
+        let mut callback = args.get(at).and_then(|f| self.callback(f, argc));
+        let result = self.call_hof_with(name, args, callback.as_mut());
+        if let Some(callback) = callback {
+            self.done_with(callback);
+        }
+        result
+    }
+
+    fn call_hof_with(
+        &mut self,
+        name: &str,
+        args: &[RuntimeValue],
+        callback: Option<&mut Callback<'_>>,
+    ) -> RuntimeValue {
+        match name {
+            "map" => {
+                let arr = match args.first() {
+                    Some(RuntimeValue::Array(a)) => a.clone(),
+                    other => {
+                        debug_assert_vm(
+                            false,
+                            &format!("map: expected Array as first argument, got {other:?}"),
+                        );
+                        return RuntimeValue::Unit;
+                    }
+                };
+                let Some(callback) = callback else {
+                    debug_assert_vm(
+                        false,
+                        &format!(
+                            "map: expected a function as second argument, got {:?}",
+                            args.get(1)
+                        ),
+                    );
+                    return RuntimeValue::Array(arr);
+                };
+                let mut result = Vec::with_capacity(arr.len());
+                for item in arr.iter() {
+                    result.push(self.call_callback(callback, std::slice::from_ref(item)));
+                    // A failure (or `exit`) stops the loop: no later call runs.
+                    if self.trap.is_some() {
+                        return RuntimeValue::Unit;
+                    }
+                }
+                RuntimeValue::array(result)
+            }
+            "filter" => {
+                let arr = match args.first() {
+                    Some(RuntimeValue::Array(a)) => a.clone(),
+                    other => {
+                        debug_assert_vm(
+                            false,
+                            &format!("filter: expected Array as first argument, got {other:?}"),
+                        );
+                        return RuntimeValue::Unit;
+                    }
+                };
+                let callback = match callback {
+                    Some(callback) => callback,
+                    None => {
+                        let filtered = arr
+                            .iter()
+                            .filter(|v| match v {
+                                RuntimeValue::Bool(b) => *b,
+                                v if v.as_int().is_some() => v.as_int().unwrap() != 0,
+                                _ => false,
+                            })
+                            .cloned()
+                            .collect();
+                        return RuntimeValue::array(filtered);
+                    }
+                };
+                let mut result = Vec::new();
+                for item in arr.iter() {
+                    let keep = self
+                        .call_callback(callback, std::slice::from_ref(item))
+                        .as_bool()
+                        .unwrap_or(false);
+                    if self.trap.is_some() {
+                        return RuntimeValue::Unit;
+                    }
+                    if keep {
+                        result.push(item.clone());
+                    }
+                }
+                RuntimeValue::array(result)
+            }
+            "reduce" => {
+                let arr = match args.first() {
+                    Some(RuntimeValue::Array(a)) => a.clone(),
+                    other => {
+                        debug_assert_vm(
+                            false,
+                            &format!("reduce: expected Array as first argument, got {other:?}"),
+                        );
+                        return RuntimeValue::Unit;
+                    }
+                };
+                let Some(callback) = callback else {
+                    debug_assert_vm(false, "reduce: expected a function as third argument");
+                    return RuntimeValue::Unit;
+                };
+                let init = args.get(1).cloned().unwrap_or(RuntimeValue::Unit);
+                let mut acc = init;
+                for item in arr.iter() {
+                    acc = self.call_callback(callback, &[acc, item.clone()]);
+                    if self.trap.is_some() {
+                        return RuntimeValue::Unit;
+                    }
+                }
+                acc
+            }
+            _ => self.call_method_hof(name, args, callback),
+        }
     }
 
     /// Calls a library function that calls nothing back.
@@ -744,13 +802,18 @@ impl Executor {
     /// The library methods that call a function argument: `xs.find(f)`,
     /// `xs.any(f)`, `xs.all(f)`, `xs.sorted_by(key)`, and `map`, `and_then`,
     /// `map_err` on `Option` and `Result`.
-    fn call_method_hof(&mut self, name: &str, args: &[RuntimeValue]) -> RuntimeValue {
-        let Some(callback) = args.get(1).and_then(Callback::of) else {
+    fn call_method_hof(
+        &mut self,
+        name: &str,
+        args: &[RuntimeValue],
+        callback: Option<&mut Callback<'_>>,
+    ) -> RuntimeValue {
+        let Some(callback) = callback else {
             debug_assert_vm(false, &format!("{name:?}: expected a function argument"));
             return RuntimeValue::Unit;
         };
-        let call = |this: &mut Self, value: &RuntimeValue| {
-            this.call_callback(&callback, std::slice::from_ref(value))
+        let mut call = |this: &mut Self, value: &RuntimeValue| {
+            this.call_callback(callback, std::slice::from_ref(value))
         };
         let items = match args.first() {
             Some(RuntimeValue::Array(items)) => Some(items.clone()),

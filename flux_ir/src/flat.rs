@@ -343,6 +343,94 @@ pub enum Op {
     Return {
         a: Reg,
     },
+
+    /// A closure over function `names[n]`, capturing the `count` values from
+    /// `a` on.
+    Closure {
+        count: u8,
+        d: Reg,
+        a: Reg,
+        n: u16,
+    },
+    /// Calls the function value in `a` with the `argc` arguments after it.
+    CallValue {
+        argc: u8,
+        d: Reg,
+        a: Reg,
+    },
+
+    /// Reads reactive value `n`.
+    Read {
+        own: bool,
+        d: Reg,
+        n: u16,
+    },
+    /// Writes reactive source `n`.
+    Write {
+        own: bool,
+        a: Reg,
+        n: u16,
+    },
+    /// Before `n = push(n, v)`: if source `n` still holds the array or map in
+    /// `a`, it lets go, so that the call changes it in place.
+    LetGo {
+        own: bool,
+        a: Reg,
+        n: u16,
+    },
+    /// Reads the part `places[p]` of its source, leaving the indices, which
+    /// are in the registers from `i` on.
+    SourcePart {
+        d: Reg,
+        p: u16,
+        i: Reg,
+    },
+    /// Replaces the part `places[p]` of its source with `v`.
+    SetSource {
+        p: u16,
+        i: Reg,
+        v: Reg,
+    },
+    /// Emits event `names[n]` with the `argc` values from `a` on.
+    Emit {
+        argc: u8,
+        a: Reg,
+        n: u16,
+    },
+
+    /// Reads member `n` of the instance in `a`.
+    Member {
+        d: Reg,
+        a: Reg,
+        n: u16,
+    },
+    /// A new instance of component `t` from the `argc` values from `a` on.
+    Construct {
+        argc: u8,
+        d: Reg,
+        a: Reg,
+        t: u16,
+    },
+    /// Calls function `f` of the instance in `a`, with the arguments after it.
+    CallMember {
+        d: Reg,
+        a: Reg,
+        f: u16,
+    },
+    /// Emits event `names[n]` of the instance in `a`: `argc` values with it.
+    EmitMember {
+        argc: u8,
+        a: Reg,
+        n: u16,
+    },
+}
+
+/// A reactive value, by its index in `CompiledProgram::nodes`. An `own` one
+/// is a member of the instance whose code runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    pub own: bool,
+    pub n: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,12 +470,16 @@ pub enum Step {
 
 /// A part of a value that is assigned: `[i].x`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Place(pub Vec<Step>);
+pub struct Place {
+    pub steps: Vec<Step>,
+    /// The source it is a part of, unless a register holds the whole value.
+    pub source: Option<Node>,
+}
 
 impl Place {
     /// How many indices it takes.
     pub fn keys(&self) -> usize {
-        self.0.iter().filter(|s| **s == Step::Index).count()
+        self.steps.iter().filter(|s| **s == Step::Index).count()
     }
 }
 
@@ -409,10 +501,30 @@ pub struct FlatFn {
     pub release: Vec<Reg>,
 }
 
+/// Where in [`FlatProgram::fns`] the code that is not a function's begins.
+/// Entry `i` of a kind is at its start plus `i`.
+#[derive(Debug, Clone, Default)]
+pub struct Bodies {
+    /// Derived values, by index in `CompiledProgram::nodes`.
+    pub nodes: usize,
+    pub watches: usize,
+    /// Handlers take the event's values they name as parameters.
+    pub handlers: usize,
+    /// Each statement of the modules' initialization.
+    pub init: usize,
+    /// Per component: each statement of its initialization.
+    pub templates: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FlatProgram {
-    /// Per entry of `CompiledProgram::functions`: its code, if covered.
+    /// Per entry of `CompiledProgram::functions`: its code, if covered. Then
+    /// the other bodies, which only the executor starts.
     pub fns: Vec<Option<FlatFn>>,
+    pub bodies: Bodies,
+    /// How many reactive values and components the program has.
+    pub nodes: usize,
+    pub templates: usize,
     /// Per function: how many parameters it takes.
     pub params: Vec<u16>,
     pub consts: Vec<IrValue>,

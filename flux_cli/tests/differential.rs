@@ -346,7 +346,15 @@ impl ReactiveGen {
 }
 
 fn run_reactive(dir: &std::path::Path, engine: &str) -> String {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_flux"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_flux"));
+    // The tree-walking VM is there for comparison until it is removed.
+    let engine = if engine == "--old-vm" {
+        command.env("FLUX_OLD_VM", "1");
+        "--vm"
+    } else {
+        engine
+    };
+    let output = command
         .args(["run", engine, "--no-cache", "--quiet", "main.fl"])
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
@@ -488,7 +496,11 @@ fn jit_matches_vm_on_generated_reactive_programs() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(200u64);
-    for seed in 0..seeds {
+    let first = std::env::var("FLUX_DIFF_FIRST")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    for seed in first..first + seeds {
         let src = ReactiveGen(Gen(seed.wrapping_mul(0x9E37_79B9) + 7)).program();
         std::fs::write(&path, &src).unwrap();
         let vm = run_reactive(dir.path(), "--vm");
@@ -519,6 +531,10 @@ fn jit_matches_vm_on_generated_reactive_programs() {
         }
         if vm != jit {
             failures.push(format!("seed {seed}\n{src}\n--- VM\n{vm}\n--- JIT\n{jit}"));
+        }
+        let old = run_reactive(dir.path(), "--old-vm");
+        if vm != old {
+            failures.push(format!("seed {seed}\n{src}\n--- VM\n{vm}\n--- OLD\n{old}"));
         }
         // `--verbose` lists what fell back to the VM.
         let stats = std::process::Command::new(env!("CARGO_BIN_EXE_flux"))
