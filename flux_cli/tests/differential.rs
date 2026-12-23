@@ -3,11 +3,17 @@
 //! operands, indexing, user enums with payloads, calls, and recursion. The VM is the reference; the JIT must give
 //! the same value or the same runtime error. Deterministic and bounded.
 
+mod recorded;
+
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use flux_cli::pipeline::{compile_with_mode, source_from};
 use flux_diagnostics::FluxError;
 use flux_runtime::ExecutionMode;
+
+/// What the first `RECORDED` generated reactive programs print.
+static REACTIVE: recorded::Recorded = recorded::Recorded::new("reactive.txt");
+const RECORDED: u64 = 200;
 
 fn jit_test_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -346,15 +352,7 @@ impl ReactiveGen {
 }
 
 fn run_reactive(dir: &std::path::Path, engine: &str) -> String {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_flux"));
-    // The tree-walking VM is there for comparison until it is removed.
-    let engine = if engine == "--old-vm" {
-        command.env("FLUX_OLD_VM", "1");
-        "--vm"
-    } else {
-        engine
-    };
-    let output = command
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_flux"))
         .args(["run", engine, "--no-cache", "--quiet", "main.fl"])
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
@@ -495,7 +493,7 @@ fn jit_matches_vm_on_generated_reactive_programs() {
     let seeds = std::env::var("FLUX_DIFF_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(200u64);
+        .unwrap_or(RECORDED);
     let first = std::env::var("FLUX_DIFF_FIRST")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -532,9 +530,10 @@ fn jit_matches_vm_on_generated_reactive_programs() {
         if vm != jit {
             failures.push(format!("seed {seed}\n{src}\n--- VM\n{vm}\n--- JIT\n{jit}"));
         }
-        let old = run_reactive(dir.path(), "--old-vm");
-        if vm != old {
-            failures.push(format!("seed {seed}\n{src}\n--- VM\n{vm}\n--- OLD\n{old}"));
+        if seed < RECORDED {
+            let root = dir.path().canonicalize().unwrap();
+            let shown = vm.replace(&format!("{}/", root.display()), "");
+            REACTIVE.check_hash(&src, &shown);
         }
         // `--verbose` lists what fell back to the VM.
         let stats = std::process::Command::new(env!("CARGO_BIN_EXE_flux"))

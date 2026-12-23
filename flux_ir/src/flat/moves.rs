@@ -37,7 +37,7 @@ pub(super) fn move_last_uses(f: &mut FlatFn, program: &FlatProgram) {
                 follow(at + 1);
             }
             if let Some(t) = op.target() {
-                follow(usize::from(t));
+                follow(t);
             }
             if let Some(d) = op.always_writes().filter(|&d| d < f.locals) {
                 now[usize::from(d) / 64] &= !(1 << (d % 64));
@@ -133,6 +133,10 @@ impl Op {
                 span(i, keys);
             }
             Op::Array { a, n, .. } => span(a, usize::from(n)),
+            Op::Extend { d, a, n } => {
+                span(d, 1);
+                span(a, usize::from(n));
+            }
             Op::Struct { a, s, .. } => {
                 let fields = program.shapes.get(usize::from(s));
                 span(a, fields.map_or(0, |s| s.order.len()));

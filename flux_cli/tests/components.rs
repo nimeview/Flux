@@ -33,15 +33,6 @@ fn both_files(files: &[(&str, &str)]) -> (Option<i32>, String, String) {
         &["run", "--jit", "--no-cache", "--quiet", "main.fl"],
     );
     assert_eq!(vm, jit, "{}", files[0].1);
-    let old = Command::new(env!("CARGO_BIN_EXE_flux"))
-        .args(["run", "--vm", "--no-cache", "--quiet", "main.fl"])
-        .env("FLUX_OLD_VM", "1")
-        .current_dir(dir.path())
-        .output()
-        .expect("spawn flux");
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    let old = (old.status.code(), text(&old.stdout), text(&old.stderr));
-    assert_eq!(vm, old, "the old VM differs on\n{}", files[0].1);
     vm
 }
 

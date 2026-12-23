@@ -1,48 +1,64 @@
-//! The flat bytecode VM against the tree-walking one: the same value, or the
-//! same runtime error with the same trace, for written and generated programs.
+//! The VM: values, runtime errors, and their traces, for written and generated
+//! programs. `recorded` holds what each must give.
+
+mod recorded;
 
 use flux_cli::pipeline::{compile_with_mode, source_from};
-use flux_runtime::{set_flat_enabled, ExecutionMode};
+use flux_runtime::{ExecutionMode, RuntimeValue};
+use recorded::Recorded;
+
+static WRITTEN: Recorded = Recorded::new("written.txt");
+static GENERATED: Recorded = Recorded::new("generated.txt");
 
 /// Two lines before every program.
 const IMPORTS: &str =
     "import collections { len, map, push, range, reduce, set }\nimport testing { assert }\n";
 
-/// `top()`'s value or its error with the trace, and how many functions were flat.
-fn run_on(src: &str, flat: bool, mode: ExecutionMode) -> (String, usize) {
-    set_flat_enabled(flat);
-    let compiled = compile_with_mode(source_from("t.fl", src), mode);
-    set_flat_enabled(true);
-    let mut compiled = match compiled {
-        Ok(compiled) => compiled,
-        Err(failed) => panic!("did not compile:\n{src}\n{:?}", failed.diagnostics.errors),
+/// Calls `calls` one after another: each one's value, or its error with the
+/// trace.
+fn run_on(src: &str, calls: &[&str], mode: ExecutionMode) -> Vec<String> {
+    let mut executor = match compile_with_mode(source_from("t.fl", src), mode) {
+        Ok(compiled) => compiled.executor,
+        Err(failed) => {
+            // An error while the module initializes is one of the results.
+            let shown = format!("{:?}", failed.diagnostics.errors);
+            assert!(shown.contains("untime"), "did not compile:\n{src}\n{shown}");
+            return vec![shown];
+        }
     };
-    let result = match compiled.executor.call("top", &[]) {
+    let shown = |name: &&str| match executor.call(name, &[]) {
         Ok(v) => v.display_string(),
         Err(e) => format!("{e:#}"),
     };
-    (result, compiled.executor.flat_functions().0)
+    calls.iter().map(shown).collect()
 }
 
-/// Both VMs agree; gives what they agreed on. At least `covered` functions
-/// must have run flat, or the comparison says nothing.
-fn agree(src: &str, covered: usize) -> String {
-    let src = &format!("{IMPORTS}{src}");
-    let (old, none) = run_on(src, false, ExecutionMode::Vm);
-    let (new, flat) = run_on(src, true, ExecutionMode::Vm);
-    assert_eq!(none, 0);
-    assert!(flat >= covered, "{flat} functions are flat:\n{src}");
-    assert_eq!(old, new, "\n{src}");
-    new
+/// What the calls give, on the VM and with the JIT.
+fn results(src: &str, calls: &[&str]) -> (String, Vec<String>) {
+    let src = format!("{IMPORTS}{src}");
+    let vm = run_on(&src, calls, ExecutionMode::Vm);
+    let jit = run_on(&src, calls, ExecutionMode::Jit);
+    assert_eq!(vm, jit, "the JIT differs on\n{src}");
+    (format!("{src}\n{}", calls.join(" ")), vm)
+}
+
+fn run_calls(src: &str, calls: &[&str]) -> Vec<String> {
+    let (program, results) = results(src, calls);
+    WRITTEN.check(&program, &results.join("\n"));
+    results
+}
+
+fn run(src: &str) -> String {
+    run_calls(src, &["top"]).remove(0)
 }
 
 #[test]
-fn an_error_crossing_both_vms_has_the_whole_trace() {
+fn an_error_through_the_library_has_the_whole_trace() {
     // `through` goes through the library and a closure to `deep`.
     let src = "fn deep(n: Int) -> Int {\n    let z = n - 3\n    10 / z\n}\n\
 fn through(n: Int) -> Int {\n    let xs = map([n], |x| deep(x))\n    xs[0]\n}\n\
 fn top() -> Int {\n    let mut i = 0\n    while i < 9 {\n        i += through(i) - through(i) + 1\n    }\n    i\n}\n";
-    let error = agree(src, 2);
+    let error = run(src);
     assert!(error.contains("integer division by zero"), "{error}");
     for frame in ["deep (t.fl:5:5)", "through (t.fl:8:5)", "top (t.fl:14:9)"] {
         assert!(error.contains(frame), "no {frame} in\n{error}");
@@ -80,7 +96,7 @@ fn every_failing_operation_is_reported_where_it_is() {
         let src = format!(
             "fn f(n: Int) -> Int {{\n    let a = n\n    if a == 1 {{\n        let b = {expr}\n        return b\n    }}\n    a\n}}\nfn top() -> Int {{ f(1) }}\n"
         );
-        let error = agree(&src, 2);
+        let error = run(&src);
         assert!(error.contains(message), "{expr}: {error}");
         assert!(error.contains("at f (t.fl:"), "{expr}: {error}");
     }
@@ -88,25 +104,17 @@ fn every_failing_operation_is_reported_where_it_is() {
 
 #[test]
 fn endless_recursion_is_an_error_not_a_crash() {
-    let flat = agree(
-        "fn f(n: Int) -> Int { f(n + 1) + 1 }\nfn top() -> Int { f(0) }\n",
-        2,
-    );
+    let flat = run("fn f(n: Int) -> Int { f(n + 1) + 1 }\nfn top() -> Int { f(0) }\n");
     assert!(flat.contains("call depth limit exceeded"), "{flat}");
     // Each level goes through the library, which calls back.
-    let mixed = agree(
-        "fn f(n: Int) -> Int { g(n + 1) + 1 }\n\
+    let mixed = run("fn f(n: Int) -> Int { g(n + 1) + 1 }\n\
 fn g(n: Int) -> Int { reduce([n], 0, |a, x| a + f(x)) }\n\
-fn top() -> Int { f(0) }\n",
-        2,
-    );
+fn top() -> Int { f(0) }\n");
     assert!(mixed.contains("call depth limit exceeded"), "{mixed}");
     // The last allowed depth works.
     assert_eq!(
-        agree(
-            "fn f(n: Int) -> Int { if n == 0 { 0 } else { 1 + f(n - 1) } }\nfn top() -> Int { f(9998) }\n",
-            2
-        ),
+        run(
+            "fn f(n: Int) -> Int { if n == 0 { 0 } else { 1 + f(n - 1) } }\nfn top() -> Int { f(9998) }\n"),
         "9998"
     );
 }
@@ -115,10 +123,7 @@ fn top() -> Int { f(0) }\n",
 fn arrays_are_values() {
     let src = "fn grow(xs: [Int]) -> [Int] {\n    let mut ys = xs\n    ys[0] = 9\n    ys = push(ys, 7)\n    ys\n}\n\
 fn top() -> ([Int], [Int], [Int], [[Int]]) {\n    let a = [1, 2]\n    let mut b = a\n    b[1] = 5\n    let c = grow(b)\n    let mut grid = [a, a]\n    grid[0] = push(grid[1], 3)\n    let out = (a, b, c, grid)\n    out\n}\n";
-    assert_eq!(
-        agree(src, 2),
-        "([1, 2], [1, 5], [9, 5, 7], [[1, 2, 3], [1, 2]])"
-    );
+    assert_eq!(run(src), "([1, 2], [1, 5], [9, 5, 7], [[1, 2, 3], [1, 2]])");
 }
 
 #[test]
@@ -127,7 +132,7 @@ fn a_loop_goes_over_what_it_was_given() {
     let mut names = [\"a\", \"b\"]\n    for name in names {\n        names[0] = name + names[0]\n        names = push(names, name)\n    }\n\
     let mut n = 0\n    let mut keys = \"\"\n    let mut m: Map[String, Int] = Map::new()\n    m[\"x\"] = 1\n    m[\"y\"] = 2\n    for (k, v) in m {\n        n += v\n        keys = keys + k\n    }\n    (xs, names, n, keys)\n}\n";
     assert_eq!(
-        agree(src, 0),
+        run(src),
         "([1, 2, 3, 10, 20, 30], [\"baa\", \"b\", \"a\", \"b\"], 3, \"xy\")"
     );
 }
@@ -136,7 +141,7 @@ fn a_loop_goes_over_what_it_was_given() {
 fn a_loop_over_a_variable_does_not_see_its_changes() {
     let src = "struct P { n: Int }\nfn top() -> ([Int], [P], [P]) {\n    let mut ps = [P { n: 1 }, P { n: 2 }]\n    let old = ps\n    let mut seen: [Int] = []\n    for p in ps {\n        ps[1].n += 5\n        ps = push(ps, p)\n        seen = push(seen, p.n)\n    }\n    for p in ps {\n        ps = []\n        seen = push(seen, p.n)\n    }\n    let out = (seen, old, ps)\n    out\n}\n";
     assert_eq!(
-        agree(src, 1),
+        run(src),
         "([1, 2, 1, 12, 1, 2], [P { n: 1 }, P { n: 2 }], [])"
     );
 }
@@ -145,25 +150,23 @@ fn a_loop_over_a_variable_does_not_see_its_changes() {
 fn a_variable_read_before_a_change_in_one_expression_keeps_its_old_value() {
     let src = "fn top() -> (Int, Int, [Int]) {\n    let mut x = 5\n    let y = x + (if x > 0 {\n        x = 100\n        x\n    } else {\n        1\n    }) + x\n\
     let mut xs = [1, 2, 3]\n    let mut i = 0\n    xs[i] += (if i == 0 {\n        i = 2\n        xs[1] = 50\n        i\n    } else {\n        0\n    })\n    let out = (x, y, xs)\n    out\n}\n";
-    assert_eq!(agree(src, 1), "(100, 205, [3, 50, 3])");
+    assert_eq!(run(src), "(100, 205, [3, 50, 3])");
 }
 
 #[test]
 fn leaving_nested_loops_and_expressions() {
     let src = "fn f(n: Int) -> String {\n    let mut out = \"\"\n    for a in [\"p\", \"q\", \"r\"] {\n        let mut i = 0\n        while true {\n            i += 1\n            if i == 2 { continue }\n            if i > 4 { break }\n            for b in [\"x\", \"y\"] {\n                if i == n && a == \"q\" {\n                    return out + \"!\" + b\n                }\n                out = out + a + b + (if i == 3 { continue } else { \".\" })\n            }\n        }\n    }\n    out\n}\n\
 fn top() -> [String] { [f(1), f(3), f(4), f(9)] }\n";
-    let shown = agree(src, 2);
+    let shown = run(src);
     assert!(shown.contains('!'), "{shown}");
 }
 
 #[test]
 fn maps_keep_their_rules() {
     let src = "fn top() -> (Map[String, Int], Int) {\n    let mut m: Map[String, Int] = Map::new()\n    m[\"a\"] = 1\n    m[\"a\" + \"\"] += 4\n    m[\"b\"] = 2\n    let copy = m\n    m = set(m, \"c\", 3)\n    m[\"b\"] -= 7\n    let out = (m, copy[\"b\"])\n    out\n}\n";
-    agree(src, 1);
-    let missing = agree(
-        "fn top() -> Int {\n    let mut m: Map[String, Int] = Map::new()\n    m[\"a\"] = 1\n    m[\"z\"] += 1\n    m[\"a\"]\n}\n",
-        1,
-    );
+    run(src);
+    let missing = run(
+        "fn top() -> Int {\n    let mut m: Map[String, Int] = Map::new()\n    m[\"a\"] = 1\n    m[\"z\"] += 1\n    m[\"a\"]\n}\n");
     assert!(missing.contains("key not found"), "{missing}");
 }
 
@@ -171,17 +174,14 @@ fn maps_keep_their_rules() {
 fn not_a_number_fails_every_comparison_but_unequal() {
     let src = "fn t(a: Float, b: Float) -> [Bool] {\n    let mut out: [Bool] = []\n    if a < b { out = push(out, true) } else { out = push(out, false) }\n    if a >= b { out = push(out, true) } else { out = push(out, false) }\n    if !(a < b) { out = push(out, true) } else { out = push(out, false) }\n    if a == b { out = push(out, true) } else { out = push(out, false) }\n    if a != b { out = push(out, true) } else { out = push(out, false) }\n    push(out, a <= b)\n}\n\
 fn top() -> [[Bool]] {\n    let nan = 0.0 / 0.0\n    [t(nan, 1.0), t(1.0, nan), t(nan, nan), t(1.0, 2.0), t(0.0, 0.0 - 0.0)]\n}\n";
-    agree(src, 2);
+    run(src);
 }
 
 #[test]
 fn small_integers_and_float32_keep_their_width() {
     let src = "fn top() -> (UInt8, Int32, Float32, Bool) {\n    let a = 250 as UInt8\n    let b = a - (1 as UInt8)\n    let c = (7 as Int32) * (0 - 3) as Int32\n    let d = (0.1 as Float32) + (0.2 as Float32)\n    let out = (b, c, d, b > a || c < (0 as Int32))\n    out\n}\n";
-    agree(src, 1);
-    let over = agree(
-        "fn top() -> UInt8 {\n    let a = 250 as UInt8\n    a + (10 as UInt8)\n}\n",
-        1,
-    );
+    run(src);
+    let over = run("fn top() -> UInt8 {\n    let a = 250 as UInt8\n    a + (10 as UInt8)\n}\n");
     assert!(over.contains("integer overflow"), "{over}");
 }
 
@@ -198,42 +198,7 @@ act fn step() { emit Step }\n\
 act fn swap() { held = [first(Probe(1), Probe(2))] }\n\
 act fn top() -> [Int] {\n    log = push(log, 0)\n    log\n}\n";
     let calls = ["step", "swap", "step", "swap", "step", "top"];
-    assert_eq!(agree_calls(src, &calls)[5], "[7, 1, 1, 0]");
-}
-
-/// Calls `calls` one after another on each VM: the same values and errors.
-/// Everything the program has must be flat.
-fn agree_calls(src: &str, calls: &[&str]) -> Vec<String> {
-    let src = &format!("{IMPORTS}{src}");
-    let run = |flat: bool| {
-        set_flat_enabled(flat);
-        let compiled = compile_with_mode(source_from("t.fl", src), ExecutionMode::Vm);
-        set_flat_enabled(true);
-        let mut executor = match compiled {
-            Ok(compiled) => compiled.executor,
-            Err(failed) => {
-                // An error while the module initializes is one of the results.
-                let shown = format!("{:?}", failed.diagnostics.errors);
-                assert!(shown.contains("untime"), "did not compile:\n{src}\n{shown}");
-                return vec![shown];
-            }
-        };
-        let (functions, all) = executor.flat_functions();
-        let (bodies, all_bodies) = executor.flat_bodies();
-        let expected = if flat { (all, all_bodies) } else { (0, 0) };
-        assert_eq!((functions, bodies), expected, "\n{src}");
-        let shown = |r: Result<flux_runtime::RuntimeValue, _>| match r {
-            Ok(v) => v.display_string(),
-            Err(e) => format!("{e:#}"),
-        };
-        calls
-            .iter()
-            .map(|name| shown(executor.call(name, &[])))
-            .collect::<Vec<_>>()
-    };
-    let (old, new) = (run(false), run(true));
-    assert_eq!(old, new, "\n{src}");
-    new
+    assert_eq!(run_calls(src, &calls)[5], "[7, 1, 1, 0]");
 }
 
 #[test]
@@ -245,15 +210,15 @@ fn apply(f: fn(Int) -> Int, n: Int) -> Int { f(n) }\n\
 fn top() -> (Int, Int, Int, [Int], Int) {\n    let mut k = 5\n    let f = adder(k)\n    k = 100\n    let g = twice(f)\n    let fs = [f, g, inc, |x| x * k]\n    \
 let mut all: [Int] = []\n    for h in fs { all = push(all, h(1)) }\n    \
 let out = (f(1), g(1), apply(inc, 7), all, reduce(map([1, 2, 3], g), 0, |a, b| a * 10 + b))\n    out\n}\n";
-    assert_eq!(agree(src, 6), "(6, 11, 8, [6, 11, 2, 100], 1233)");
+    assert_eq!(run(src), "(6, 11, 8, [6, 11, 2, 100], 1233)");
     let failing = "fn div(k: Int) -> fn(Int) -> Int { |x| x / k }\n\
 fn top() -> Int {\n    let f = div(0)\n    1 + f(3)\n}\n";
-    let error = agree(failing, 3);
+    let error = run(failing);
     assert!(error.contains("<closure>"), "{error}");
     let endless =
         "struct F { f: fn(Int) -> Int }\nfn go(f: fn(Int) -> Int, n: Int) -> Int { f(n) }\n\
 fn down(n: Int) -> Int { go(|x| down(x + 1) + 1, n) }\nfn top() -> Int { down(0) }\n";
-    assert!(agree(endless, 4).contains("call depth limit exceeded"));
+    assert!(run(endless).contains("call depth limit exceeded"));
 }
 
 #[test]
@@ -266,7 +231,7 @@ watch total(old) {\n    log = push(log, old * 1000 + total)\n}\n\
 act fn both() -> Int {\n    emit Twice(2)\n    let before = total\n    xs[len(xs) - 1] = before\n    inner(3)\n    total\n}\n\
 act fn inner(n: Int) { emit Add(n) }\n\
 track fn top() -> ([Int], [Int], Int) {\n    let out = (xs, log, big)\n    out\n}\n";
-    let results = agree_calls(src, &["both", "top", "both", "top"]);
+    let results = run_calls(src, &["both", "top", "both", "top"]);
     assert!(results[1].contains("-"), "{results:?}");
 }
 
@@ -288,7 +253,7 @@ act fn fine() {{ p.t[0] += xs[1]\n m[\"a\"] = p.t[0]\n m[\"a\"] *= 2\n p.n = m[\
 act fn bad() -> Int {{\n    k = 7\n    {stmt}\n    1\n}}\n\
 track fn top() -> ([Int], P, Map[String, Int]) {{\n    let out = (xs, p, m)\n    out\n}}\n"
         );
-        let results = agree_calls(&src, &["fine", "top", "bad", "top"]);
+        let results = run_calls(&src, &["fine", "top", "bad", "top"]);
         assert!(results[1].contains("P { n: 12, t: [6] }"), "{results:?}");
         assert!(results[2].contains(message), "{stmt}: {results:?}");
         assert!(results[2].contains("at bad (t.fl:"), "{stmt}: {results:?}");
@@ -304,7 +269,7 @@ live fn Probe(id: Int) {\n    pub let mut n = id * 10\n    pub derived m = n + l
 act fn change(mut p: Probe) -> Int {\n    p = Probe(2)\n    emit Step\n    p.bump(1)\n}\n\
 act fn hold() -> Int {\n    let mut p = Probe(3)\n    let f = || p\n    p = Probe(4)\n    emit Step\n    emit p.Set(7)\n    p.n + f().m\n}\n\
 act fn top() -> [Int] {\n    let mut q = Probe(1)\n    let c = change(mut q)\n    log = push(log, c)\n    log = push(log, hold())\n    emit Step\n    log\n}\n";
-    agree_calls(src, &["top", "top"]);
+    run_calls(src, &["top", "top"]);
 }
 
 const SHAPES: &str = "struct Q { x: Int, tags: [String] }\nstruct P { n: Int, q: Q }\n\
@@ -320,7 +285,7 @@ fn res(r: Result[Int, String]) -> String {{\n    match r {{ Ok(v) => \"ok\", Err
 fn top() -> ([Int], [String], Bool) {{\n    let e = Pair {{ a: 5, b: p(4) }}\n    let out = ([f(A(9)), f(A(2)), f(e), f(B), f(e)], [lit(1), lit(2), lit(0 - 4), lit(7), res(Ok(1)), res(Err(\"bad\"))], B == B)\n    out\n}}\n"
     );
     assert_eq!(
-        agree(&src, 5),
+        run(&src),
         "([9, 0, 13, 1, 13], [\"one\", \"two\", \"neg\", \"many\", \"ok\", \"bad\"], true)"
     );
 }
@@ -332,7 +297,7 @@ fn a_pattern_takes_apart_the_struct_a_variant_carries() {
 fn f(s: S) -> Int {\n    match s {\n        Dot { x, y } => x * 10 + y,\n        Box { x, y } => x.x + x.y + y,\n        No => 0\n    }\n}\n\
 fn top() -> ([Int], [S], Bool) {\n    let q = Point { y: 2, x: 1 }\n    let all = [Dot(q), Box { x: q, y: 7 }, No]\n    let out = ([f(all[0]), f(all[1]), f(all[2])], all, all[1] == Box { y: 7, x: q })\n    out\n}\n";
     assert_eq!(
-        agree(src, 2),
+        run(src),
         "([12, 10, 0], [S::Dot(Point { x: 1, y: 2 }), S::Box { x: Point { x: 1, y: 2 }, y: 7 }, S::No], true)"
     );
 }
@@ -343,7 +308,7 @@ fn a_field_is_found_wherever_its_struct_keeps_it() {
     let src = "struct A { m: Int, z: Int }\nstruct B { a: Int, m: Int }\nstruct C { a: Int, b: Int, m: Int }\n\
 fn top() -> (Int, Int, Int, A, B, C) {\n    let mut a = A { m: 1, z: 9 }\n    let mut b = B { a: 9, m: 2 }\n    let mut c = C { a: 9, b: 9, m: 3 }\n    a.m += 10\n    b.m += 10\n    c.m += 10\n    let out = (a.m, b.m, c.m, a, b, c)\n    out\n}\n";
     assert_eq!(
-        agree(src, 1),
+        run(src),
         "(11, 12, 13, A { m: 11, z: 9 }, B { a: 9, m: 12 }, C { a: 9, b: 9, m: 13 })"
     );
 }
@@ -355,10 +320,7 @@ fn quarter(n: Int) -> Option[Int] {\n    let h = half(n)?\n    Some(1 + half(h)?
 fn check(n: Int) -> Result[Int, String] { if n > 0 { Ok(n) } else { Err(\"low\") } }\n\
 fn sum(xs: [Int]) -> Result[Int, String] {\n    let mut total = 0\n    for x in xs {\n        total = total * 10 + check(x)?\n    }\n    Ok(total)\n}\n\
 fn top() -> ([Option[Int]], [Result[Int, String]]) {\n    let out = ([quarter(8), quarter(6), quarter(3)], [sum([1, 2, 3]), sum([1, 0, 3])])\n    out\n}\n";
-    assert_eq!(
-        agree(src, 5),
-        "([Some(3), None, None], [Ok(123), Err(\"low\")])"
-    );
+    assert_eq!(run(src), "([Some(3), None, None], [Ok(123), Err(\"low\")])");
 }
 
 #[test]
@@ -369,7 +331,7 @@ fn top() -> ([P], [P], P, P, [[Int]], Map[String, P]) {{\n    let mut ps = [p(1)
 let mut grid = [[1, 2], [3, 4]]\n    let mut i = 0\n    grid[i][i + 1] += (if i == 0 {{\n        i = 1\n        grid[0][1] = 50\n        i\n    }} else {{\n        0\n    }})\n    grid[i][i] = i\n    \
 let mut m: Map[String, P] = Map::new()\n    m[\"a\"] = one\n    m[\"a\" + \"\"].q.x -= 3\n    m[\"b\"] = m[\"a\"] with {{ n: 0 }}\n    let out = (ps, old, one, was, grid, m)\n    out\n}}\n"
     );
-    let shown = agree(&src, 3);
+    let shown = run(&src);
     assert!(shown.contains("[[1, 3], [3, 1]]"), "{shown}");
     assert!(shown.contains("t!!"), "{shown}");
 }
@@ -388,7 +350,7 @@ fn a_bad_place_is_reported_and_changes_nothing() {
         let src = format!(
             "{SHAPES}fn f(n: Int) -> Int {{\n    let mut ps = [p(1)]\n    let mut m: Map[String, P] = Map::new()\n    m[\"a\"] = ps[0]\n    {place}\n    len(ps) + len(m)\n}}\nfn top() -> Int {{ f(3) }}\n"
         );
-        let error = agree(&src, 3);
+        let error = run(&src);
         assert!(error.contains(message), "{place}: {error}");
         assert!(error.contains("at f (t.fl:"), "{place}: {error}");
     }
@@ -399,14 +361,14 @@ fn with_takes_its_values_before_it_changes_anything() {
     let src = format!(
         "{SHAPES}fn top() -> (P, P, P) {{\n    let mut a = p(3)\n    let b = a with {{ n: a.q.x, q: a.q with {{ x: a.n }} }}\n    let c = a with {{ n: (if a.n == 3 {{\n        a = p(8)\n        a.n\n    }} else {{\n        0\n    }}) }}\n    let out = (a, b, c)\n    out\n}}\n"
     );
-    agree(&src, 2);
+    run(&src);
 }
 
 #[test]
 fn strings_grow_without_changing_their_copies() {
     let src = "fn top() -> (String, String, String, [String]) {\n    let mut s = \"a\"\n    let t = s\n    let mut parts = [s]\n    for c in [\"b\", \"c\"] {\n        s = s + c\n        s += s\n        parts = push(parts, s + t + c)\n    }\n    let u = t + s + t\n    let out = (s, t, u, parts)\n    out\n}\n";
     assert_eq!(
-        agree(src, 1),
+        run(src),
         "(\"ababcababc\", \"a\", \"aababcababca\", [\"a\", \"ababab\", \"ababcababcac\"])"
     );
 }
@@ -703,12 +665,15 @@ fn made(k: Int) -> fn(Int) -> Int { |x| x * 2 - k }\nfn swap(mut c: C) -> C {\n 
 }
 
 #[test]
-fn generated_components_behave_the_same_on_both() {
-    let seeds = seeds(200);
+fn generated_components() {
+    let seeds = seeds(COMPONENTS);
     let (mut fine, mut failed) = (0, 0);
     for seed in seeds.clone() {
         let src = component_program(&mut Gen(seed.wrapping_mul(0x9E37_79B9) + 5));
-        let results = agree_calls(&src, &["go", "top", "go", "top"]);
+        let (program, results) = results(&src, &["go", "top", "go", "top"]);
+        if seed < COMPONENTS {
+            GENERATED.check_hash(&program, &results.join("\n"));
+        }
         if results.last().is_some_and(|r| r.starts_with('(')) {
             fine += 1;
         } else {
@@ -722,6 +687,65 @@ fn generated_components_behave_the_same_on_both() {
     );
 }
 
+/// More instructions than a conditional jump can cross, and more elements
+/// than there are registers.
+#[test]
+fn a_very_long_function_runs() {
+    let many = "n, ".repeat(70_000);
+    let src = format!(
+        "{IMPORTS}fn f(n: Int) -> Int {{\n    let mut out = 0\n    for i in [1, 2, 3] {{\n        if i == n {{ continue }}\n        \
+let xs = [i, {many}5]\n        if xs[0] == 3 {{ break }}\n        out += len(xs) + xs[0] + xs[70000] + xs[70001]\n    }}\n    out\n}}\n\
+fn top() -> [Int] {{ [f(1), f(2), f(9)] }}\n"
+    );
+    assert_eq!(
+        run_on(&src, &["top"], ExecutionMode::Vm),
+        ["[70010, 70010, 140035]"]
+    );
+}
+
+#[test]
+fn what_does_not_fit_is_refused_before_it_runs() {
+    let params = (0..300).map(|i| format!("p{i}: Int"));
+    let params = params.collect::<Vec<_>>().join(", ");
+    let args = vec!["1"; 300].join(", ");
+    let src = format!("event E({params})\nact fn wide() {{ emit E({args}) }}\n");
+    let failed = compile_with_mode(source_from("t.fl", &src), ExecutionMode::Vm);
+    let errors = failed.err().map(|f| format!("{:?}", f.diagnostics.errors));
+    let errors = errors.unwrap_or_default();
+    assert!(errors.contains("`wide` is too large to run"), "{errors}");
+}
+
+/// A host may give more values than are named, but not fewer.
+#[test]
+fn a_host_gives_every_value_that_is_named() {
+    let src = "event E(a: Int, b: Int)\nlet mut n = 0\non E { n += 1 }\non E(a, b) { n += b }\n\
+fn add(a: Int, b: Int) -> Int { a + b }\n";
+    let start = || match compile_with_mode(source_from("t.fl", src), ExecutionMode::Vm) {
+        Ok(compiled) => compiled.executor,
+        Err(failed) => panic!("{:?}", failed.diagnostics.errors),
+    };
+    let int = RuntimeValue::int_i64;
+    let mut executor = start();
+    assert_eq!(executor.call("add", &[int(1), int(2), int(9)]), Ok(int(3)));
+    executor.emit_values("E", vec![int(4), int(5), int(6)]);
+    assert_eq!(executor.get_value("n"), Some(int(6)));
+    let error = executor.call("add", &[int(1)]).unwrap_err().to_string();
+    assert!(error.contains("unbound name"), "{error}");
+
+    let mut executor = start();
+    executor.emit_values("E", vec![int(4)]);
+    let error = executor.runtime_error().expect("fails").to_string();
+    assert!(
+        error.contains("unbound name") && error.contains("on E"),
+        "{error}"
+    );
+}
+
+/// Results are recorded for this many seeds; beyond them, a longer run only
+/// compares the VM with the JIT.
+const PROGRAMS: u64 = 300;
+const COMPONENTS: u64 = 200;
+
 /// `FLUX_DIFF_SEEDS` seeds; a long run can be split: `FLUX_DIFF_FIRST` is
 /// its first one.
 fn seeds(default: u64) -> std::ops::Range<u64> {
@@ -731,14 +755,17 @@ fn seeds(default: u64) -> std::ops::Range<u64> {
 }
 
 #[test]
-fn generated_programs_give_the_same_on_both() {
-    let all = seeds(300);
+fn generated_programs() {
+    let all = seeds(PROGRAMS);
     let seeds = all.end - all.start;
     let (mut values, mut errors) = (0, 0);
     for seed in all {
         let src = Gen(seed.wrapping_mul(0x9E37_79B9) + 1).program();
-        // Every function.
-        if agree(&src, 7).starts_with("runtime error") {
+        let (program, results) = results(&src, &["top"]);
+        if seed < PROGRAMS {
+            GENERATED.check_hash(&program, &results[0]);
+        }
+        if results[0].starts_with("runtime error") {
             errors += 1;
         } else {
             values += 1;

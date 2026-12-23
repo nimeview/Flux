@@ -41,7 +41,7 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
     };
     let params = |f: u16| program.params.get(usize::from(f)).map(|&n| usize::from(n));
     for (at, op) in f.code.iter().enumerate() {
-        if op.target().is_some_and(|t| usize::from(t) >= f.code.len()) {
+        if op.target().is_some_and(|t| t >= f.code.len()) {
             return fail(at, "jump out of the code");
         }
         let ok = match *op {
@@ -87,7 +87,7 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             }
             Op::CallMember { d, a, f } => one(d) && params(f).is_some_and(|n| span(a, n + 1)),
             Op::Small { d, .. } => one(d),
-            Op::Const { d, k } => one(d) && usize::from(k) < program.consts.len(),
+            Op::Const { d, k } => one(d) && (k as usize) < program.consts.len(),
             Op::Drop { a, n } => span(a, usize::from(n)),
             Op::Add { d, a, b }
             | Op::Sub { d, a, b }
@@ -112,6 +112,7 @@ pub fn verify(f: &FlatFn, program: &FlatProgram) -> Result<(), String> {
             // What is stored is read while `a` is being written.
             Op::Push { a, v } => one(a) && one(v) && a != v,
             Op::Array { d, a, n } => one(d) && span(a, usize::from(n)),
+            Op::Extend { d, a, n } => one(d) && d < a && span(a, usize::from(n)),
             Op::Struct { d, a, s } => {
                 one(d)
                     && program

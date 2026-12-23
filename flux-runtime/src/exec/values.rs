@@ -1,11 +1,11 @@
-//! Pure value helpers used by the VM interpreter: binary operators, variant
-//! inspection, IR value conversions and small predicates.
+//! Pure value helpers the VM uses: variant inspection, indexing, IR value
+//! conversions, and small predicates.
 
 use flux_ir::IrValue;
-use flux_value::{ArithError, NumOp, Payload};
+use flux_value::{ArithError, Payload};
 
 use crate::graph::RuntimeValue;
-use crate::vm::{debug_assert_vm, stack_pop};
+use crate::vm::debug_assert_vm;
 
 pub(super) fn variant_tag_eq(val: Option<&RuntimeValue>, variant: &str) -> bool {
     match val {
@@ -93,104 +93,6 @@ pub(super) fn index_value(
         _ => None,
     };
     element.ok_or(ArithError::IndexOutOfBounds)
-}
-
-/// Both top operands as `Int64`: the common case, computed in place
-/// instead of moving two values off the stack and one back.
-fn top_i64_pair(stack: &[RuntimeValue]) -> Option<(i64, i64)> {
-    use flux_value::IntWidth::I64;
-    match stack {
-        [.., RuntimeValue::Int {
-            width: I64,
-            bits: a,
-        }, RuntimeValue::Int {
-            width: I64,
-            bits: b,
-        }] => Some((*a as i64, *b as i64)),
-        _ => None,
-    }
-}
-
-/// The two topmost operands when both are `Float64`.
-#[inline]
-fn top_f64_pair(stack: &[RuntimeValue]) -> Option<(f64, f64)> {
-    use flux_value::FloatWidth::F64;
-    match stack {
-        [.., RuntimeValue::Float {
-            width: F64,
-            bits: a,
-        }, RuntimeValue::Float {
-            width: F64,
-            bits: b,
-        }] => Some((f64::from_bits(*a), f64::from_bits(*b))),
-        _ => None,
-    }
-}
-
-/// Ordered comparison; NaN compares false, matching IEEE.
-pub(super) fn cmp<F>(stack: &mut Vec<RuntimeValue>, f: F)
-where
-    F: FnOnce(std::cmp::Ordering) -> bool,
-{
-    if let Some((x, y)) = top_i64_pair(stack) {
-        stack.pop();
-        if let Some(top) = stack.last_mut() {
-            *top = RuntimeValue::Bool(f(x.cmp(&y)));
-        }
-        return;
-    }
-    if let Some((x, y)) = top_f64_pair(stack) {
-        stack.pop();
-        if let Some(top) = stack.last_mut() {
-            *top = RuntimeValue::Bool(x.partial_cmp(&y).is_some_and(f));
-        }
-        return;
-    }
-    let b = stack_pop(stack, "comparison rhs");
-    let a = stack_pop(stack, "comparison lhs");
-    debug_assert_vm(
-        (a.is_numeric() && b.is_numeric())
-            || (matches!(a, RuntimeValue::String(_)) && matches!(b, RuntimeValue::String(_))),
-        "comparison: expected numbers or strings on stack",
-    );
-    stack.push(RuntimeValue::Bool(
-        flux_value::compare(&a, &b).is_some_and(f),
-    ));
-}
-
-pub(super) fn eq_binop(stack: &mut Vec<RuntimeValue>, negate: bool) {
-    let b = stack_pop(stack, "equality rhs");
-    let a = stack_pop(stack, "equality lhs");
-    stack.push(RuntimeValue::Bool(
-        flux_value::values_equal(&a, &b) != negate,
-    ));
-}
-
-/// `+ - * / %`; `+` also concatenates strings.
-pub(super) fn arith_binop(stack: &mut Vec<RuntimeValue>, op: NumOp) -> Result<(), ArithError> {
-    if let Some((x, y)) = top_i64_pair(stack) {
-        let result = flux_value::binary_i64(op, x, y)?;
-        stack.pop();
-        if let Some(top) = stack.last_mut() {
-            *top = result;
-        }
-        return Ok(());
-    }
-    if let Some((x, y)) = top_f64_pair(stack) {
-        stack.pop();
-        if let Some(top) = stack.last_mut() {
-            *top = flux_value::binary_f64(op, x, y);
-        }
-        return Ok(());
-    }
-    let b = stack_pop(stack, "arithmetic rhs");
-    let a = stack_pop(stack, "arithmetic lhs");
-    if let (NumOp::Add, RuntimeValue::String(a), RuntimeValue::String(b)) = (op, &a, &b) {
-        stack.push(RuntimeValue::string(flux_value::concat_strings(a, b)?));
-        return Ok(());
-    }
-    stack.push(flux_value::binary(op, &a, &b)?);
-    Ok(())
 }
 
 pub(super) fn to_runtime(v: &IrValue) -> RuntimeValue {

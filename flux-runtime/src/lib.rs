@@ -8,8 +8,6 @@ mod vm;
 pub use backend::JitBackend;
 pub use backend::{EvalContext, ExecBackend, JitResult, VmBackend};
 pub use error::{ExecutorError, RuntimeError};
-#[doc(hidden)]
-pub use exec::set_flat_enabled;
 pub use exec::{EventSender, Executor, Host, HostFn};
 pub use flux_ir::{EffectMeta, EffectTrigger, HandlerKind};
 #[cfg(feature = "jit")]
@@ -21,7 +19,7 @@ pub use vm::validate_program;
 /// Which execution engine the `Executor` uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionMode {
-    /// Tree-walking stack-machine VM (default, always available).
+    /// The bytecode VM (default, always available).
     #[default]
     Vm,
     /// Cranelift JIT — numeric derived-nodes and pure functions are

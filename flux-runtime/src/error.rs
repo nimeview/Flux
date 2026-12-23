@@ -77,6 +77,8 @@ pub enum ExecutorError {
     Runtime(RuntimeError),
     /// The program declares `extern fn`s the host does not provide.
     MissingHostFunctions(Vec<String>),
+    /// The code of this function or value does not fit the VM's instructions.
+    TooLarge(String),
 }
 
 impl std::fmt::Display for ExecutorError {
@@ -84,6 +86,10 @@ impl std::fmt::Display for ExecutorError {
         match self {
             Self::Invalid(msg) => write!(f, "invalid program: {msg}"),
             Self::Runtime(err) => err.fmt(f),
+            Self::TooLarge(name) => write!(
+                f,
+                "`{name}` is too large to run: split it into smaller functions"
+            ),
             Self::MissingHostFunctions(names) => {
                 let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
                 write!(

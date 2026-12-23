@@ -12,7 +12,7 @@ fn flat(src: &str) -> FlatProgram {
     let hir = hir.unwrap_or_else(|| panic!("{:?}", diags.errors));
     let mut ir = flux_ir::lower_to_ir(&hir, SourceId(0), &mut diags).unwrap();
     flux_ir::resolve_locals(&mut ir);
-    let flat = compile(&ir);
+    let flat = compile(&ir).unwrap();
     for f in flat.fns.iter().flatten() {
         assert_eq!(verify(f, &flat), Ok(()), "{f:?}");
     }
@@ -109,6 +109,8 @@ fn verify_refuses_what_would_leave_a_frame_or_a_table() {
         // `g` takes two arguments; only one register is left.
         vec![Op::Call { d: 0, a: 1, f: 0 }, ret],
         vec![Op::Array { d: 0, a: 1, n: 2 }, ret],
+        vec![Op::Extend { d: 0, a: 1, n: 2 }, ret],
+        vec![Op::Extend { d: 1, a: 1, n: 1 }, ret],
         vec![Op::Struct { d: 0, a: 0, s: 999 }, ret],
         vec![Op::ForStart { a: 1 }, ret],
         vec![Op::SetIndex { a: 0, i: 0, v: 1 }, ret],

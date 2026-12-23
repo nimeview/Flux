@@ -1,9 +1,8 @@
-//! Flat register bytecode for functions.
+//! Flat register bytecode, which the VM runs.
 //!
-//! [`compile`] turns a function's nested IR into one array of small
-//! instructions with jumps, over numbered registers. A function that uses
-//! something it does not cover yet has no flat code, and the tree-walking VM
-//! runs it; the two must behave exactly alike.
+//! [`compile`] turns the nested IR of each function, derived value, handler,
+//! watch, and initialization statement into one array of small instructions
+//! with jumps, over numbered registers.
 //!
 //! A frame's registers are its local slots, then its temporaries. A value a
 //! temporary holds is moved out when it is used, so nothing outlives its use:
@@ -81,7 +80,7 @@ pub enum Op {
     },
     Const {
         d: Reg,
-        k: u16,
+        k: u32,
     },
 
     Add {
@@ -160,7 +159,7 @@ pub enum Op {
     },
 
     Jump {
-        t: u16,
+        t: u32,
     },
     /// Jumps when the Boolean in `a` is `when`.
     JumpIf {
@@ -198,6 +197,13 @@ pub enum Op {
 
     /// An array of the `n` values from `a` on.
     Array {
+        d: Reg,
+        a: Reg,
+        n: u16,
+    },
+    /// Appends the `n` values from `a` on to the array in `d`, which is a
+    /// long literal being built.
+    Extend {
         d: Reg,
         a: Reg,
         n: u16,
@@ -516,10 +522,20 @@ pub struct Bodies {
     pub templates: Vec<usize>,
 }
 
+/// Code that [`compile`] cannot turn into instructions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    /// The function, value, or event whose code it is.
+    pub name: String,
+    /// It is too large; otherwise lowering produced something unexpected.
+    pub too_large: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FlatProgram {
-    /// Per entry of `CompiledProgram::functions`: its code, if covered. Then
-    /// the other bodies, which only the executor starts.
+    /// Per entry of `CompiledProgram::functions`: its code. Then the other
+    /// bodies, which only the executor starts; `None` for a node that is not
+    /// a derived value.
     pub fns: Vec<Option<FlatFn>>,
     pub bodies: Bodies,
     /// How many reactive values and components the program has.
@@ -534,33 +550,34 @@ pub struct FlatProgram {
 
 impl Op {
     /// The jump target, if the instruction has one.
-    pub fn target(&self) -> Option<u16> {
+    pub fn target(&self) -> Option<usize> {
         match *self {
-            Op::Jump { t }
-            | Op::JumpIf { t, .. }
+            Op::Jump { t } => Some(t as usize),
+            Op::JumpIf { t, .. }
             | Op::JumpCmp { t, .. }
             | Op::JumpNot { t, .. }
             | Op::JumpCmpSmall { t, .. }
             | Op::JumpNotSmall { t, .. }
             | Op::JumpVariant { t, .. }
             | Op::Unwrap { t, .. }
-            | Op::ForNext { t, .. } => Some(t),
+            | Op::ForNext { t, .. } => Some(usize::from(t)),
             _ => None,
         }
     }
 
-    pub(crate) fn target_mut(&mut self) -> Option<&mut u16> {
+    pub(crate) fn set_target(&mut self, to: usize) -> Result<(), std::num::TryFromIntError> {
         match self {
-            Op::Jump { t }
-            | Op::JumpIf { t, .. }
+            Op::Jump { t } => *t = u32::try_from(to)?,
+            Op::JumpIf { t, .. }
             | Op::JumpCmp { t, .. }
             | Op::JumpNot { t, .. }
             | Op::JumpCmpSmall { t, .. }
             | Op::JumpNotSmall { t, .. }
             | Op::JumpVariant { t, .. }
             | Op::Unwrap { t, .. }
-            | Op::ForNext { t, .. } => Some(t),
-            _ => None,
+            | Op::ForNext { t, .. } => *t = u16::try_from(to)?,
+            _ => {}
         }
+        Ok(())
     }
 }

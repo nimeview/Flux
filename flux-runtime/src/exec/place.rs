@@ -8,8 +8,7 @@
 
 use std::collections::btree_map::Entry;
 
-use flux_ir::PlaceOp;
-use flux_value::{ArithError, MapKey, NumOp};
+use flux_value::{ArithError, MapKey};
 
 use crate::RuntimeValue;
 
@@ -105,22 +104,4 @@ pub(super) fn update(
             Err(ArithError::IndexOutOfBounds)
         }
     }
-}
-
-/// `old op value`, as the operator computes it in an expression.
-pub(super) fn combine(
-    op: PlaceOp,
-    old: RuntimeValue,
-    value: RuntimeValue,
-) -> Result<RuntimeValue, ArithError> {
-    let op = match op {
-        PlaceOp::Add => NumOp::Add,
-        PlaceOp::Sub => NumOp::Sub,
-        PlaceOp::Mul => NumOp::Mul,
-        PlaceOp::Div => NumOp::Div,
-        PlaceOp::Rem => NumOp::Rem,
-    };
-    let mut stack = vec![old, value];
-    super::values::arith_binop(&mut stack, op)?;
-    Ok(stack.pop().unwrap_or(RuntimeValue::Unit))
 }

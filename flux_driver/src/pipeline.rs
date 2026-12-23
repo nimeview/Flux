@@ -204,7 +204,7 @@ fn executor_error_diagnostic(
         end: 0,
     };
     match err {
-        ExecutorError::MissingHostFunctions(_) => FluxError::Runtime {
+        ExecutorError::MissingHostFunctions(_) | ExecutorError::TooLarge(_) => FluxError::Runtime {
             message: err.to_string(),
             span: span_to_miette(file_start),
             source_id: source.id,

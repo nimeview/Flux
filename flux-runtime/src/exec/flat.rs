@@ -1,8 +1,8 @@
-//! Runs `flux_ir::flat` code: functions the flat compiler covers.
+//! The VM: runs `flux_ir::flat` code.
 //!
 //! One loop runs any number of flat calls, each frame a window of one register
 //! stack, so a call between two of them does not recurse here. Everything
-//! else (a function without flat code, a compiled one, the library) goes
+//! else (a function the JIT compiled, the library, a component's code) goes
 //! through the executor, which may come back here with a stack of its own.
 //!
 //! This is the only module that reads registers and code unchecked. That is
@@ -19,22 +19,10 @@ use super::values::{
     display_fn_name, extract_variant_payload, index_value, to_runtime, variant_tag_eq,
 };
 use super::{Executor, Function};
+use crate::error::ExecutorError;
 use crate::graph::{NodeId, RuntimeValue};
 
 const _: () = assert!(std::mem::size_of::<Op>() == 8);
-
-thread_local! {
-    static ENABLED: std::cell::Cell<bool> =
-        std::cell::Cell::new(std::env::var_os("FLUX_OLD_VM").is_none());
-}
-
-/// Whether executors made on this thread from now on use flat code. Off, the
-/// tree-walking VM runs everything (also with `FLUX_OLD_VM` set): for
-/// comparing the two while both exist.
-#[doc(hidden)]
-pub fn set_flat_enabled(on: bool) {
-    ENABLED.with(|e| e.set(on));
-}
 
 /// A program's flat code, with what its instructions refer to by number.
 pub(super) struct FlatCode {
@@ -46,14 +34,14 @@ pub(super) struct FlatCode {
     variants: Vec<Variant>,
     /// Per variant: its value without a payload, made once.
     units: Vec<RuntimeValue>,
-    /// Every function, for calls to those without flat code.
+    /// Every function, for calls that take another way than [`Way::Here`].
     functions: Vec<Arc<Function>>,
     /// Per function: how a call must treat it.
     ways: Vec<Way>,
     bodies: flat::Bodies,
 }
 
-/// How to call a function that has flat code.
+/// How to call a function.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
     /// In a frame of the caller's loop.
@@ -71,7 +59,7 @@ impl FlatCode {
         program: &flux_ir::CompiledProgram,
         functions: Vec<Arc<Function>>,
         native: Vec<bool>,
-    ) -> Self {
+    ) -> Result<Self, ExecutorError> {
         let ways = functions
             .iter()
             .zip(native)
@@ -82,70 +70,46 @@ impl FlatCode {
                 (true, true) => Way::NativeAct,
             })
             .collect();
-        let mut code = Self {
-            fns: Vec::new(),
-            bodies: flat::Bodies {
-                templates: vec![0; program.templates.len()],
-                ..Default::default()
-            },
-            library: Vec::new(),
-            consts: Vec::new(),
-            shapes: Vec::new(),
-            variants: Vec::new(),
-            units: Vec::new(),
-            functions,
-            ways,
-        };
-        if !ENABLED.with(std::cell::Cell::get) {
-            return code;
-        }
         // It recurses over expressions, which can nest deeply.
         let flat = stacker::maybe_grow(16 << 20, 64 << 20, || flat::compile(program));
-        code.fns = flat
-            .fns
-            .iter()
-            .map(|f| {
-                let f = f.as_ref()?;
-                let checked = flat::verify(f, &flat);
-                debug_assert!(checked.is_ok(), "{checked:?}");
-                checked.is_ok().then(|| f.clone())
-            })
-            .collect();
+        let flat = flat.map_err(|refused| {
+            let name = display_fn_name(&refused.name);
+            if refused.too_large {
+                ExecutorError::TooLarge(name)
+            } else {
+                ExecutorError::Invalid(format!("no bytecode for `{name}`"))
+            }
+        })?;
+        for f in flat.fns.iter().flatten() {
+            flat::verify(f, &flat).map_err(ExecutorError::Invalid)?;
+        }
         let names = |f: &Option<FlatFn>| {
             f.iter()
                 .flat_map(|f| &f.names)
                 .map(|n| flux_std::direct(n))
                 .collect()
         };
-        code.library = code.fns.iter().map(names).collect();
-        code.consts = flat.consts.iter().map(to_runtime).collect();
-        code.shapes = flat.shapes;
-        code.units = flat
-            .variants
-            .iter()
-            .map(|v| RuntimeValue::user_enum(v.type_name, v.name, Payload::None))
-            .collect();
-        code.variants = flat.variants;
-        code.bodies = flat.bodies;
-        code
-    }
-
-    pub(super) fn has(&self, index: usize) -> bool {
-        self.fns.get(index).is_some_and(Option::is_some)
+        let unit = |v: &Variant| RuntimeValue::user_enum(v.type_name, v.name, Payload::None);
+        Ok(Self {
+            library: flat.fns.iter().map(names).collect(),
+            fns: flat.fns,
+            consts: flat.consts.iter().map(to_runtime).collect(),
+            shapes: flat.shapes,
+            units: flat.variants.iter().map(unit).collect(),
+            variants: flat.variants,
+            functions,
+            ways,
+            bodies: flat.bodies,
+        })
     }
 
     pub(super) fn bodies(&self) -> &flat::Bodies {
         &self.bodies
     }
-
-    /// How many functions, and how many other bodies, have flat code.
-    pub(super) fn covered(&self) -> (usize, usize) {
-        let functions = self.functions.len().min(self.fns.len());
-        let (functions, others) = self.fns.split_at(functions);
-        let count = |fns: &[Option<FlatFn>]| fns.iter().flatten().count();
-        (count(functions), count(others))
-    }
 }
+
+/// Register stacks kept for reuse; deeper nesting allocates beyond this.
+const STACKS_KEPT: usize = 64;
 
 /// A caller to come back to.
 struct Frame {
@@ -157,8 +121,8 @@ struct Frame {
     d: u16,
 }
 
-/// Kept for reuse: an allocation per call from the tree-walking VM would
-/// cost more than a small function.
+/// Kept for reuse: an allocation per handler or callback would cost more than
+/// a small one takes to run.
 #[derive(Default)]
 pub(super) struct FlatStack {
     /// Between runs no register holds a shared value.
@@ -230,7 +194,7 @@ fn copy(v: &RuntimeValue) -> RuntimeValue {
     }
 }
 
-/// The cases the loop does not handle itself, as the VM computes them.
+/// The cases the loop does not handle itself.
 #[inline(never)]
 fn arith(op: NumOp, a: &RuntimeValue, b: &RuntimeValue) -> Result<RuntimeValue, ArithError> {
     if let (NumOp::Add, RuntimeValue::String(a), RuntimeValue::String(b)) = (op, a, b) {
@@ -344,6 +308,15 @@ fn load(regs: &mut [RuntimeValue], at: usize, values: &[RuntimeValue]) {
     }
 }
 
+/// Moves `values` to the end of the array `items`.
+#[inline(never)]
+fn extend(items: &mut RuntimeValue, values: &mut [RuntimeValue]) {
+    if let RuntimeValue::Array(items) = items {
+        let values = values.iter_mut();
+        Arc::make_mut(items).extend(values.map(|v| std::mem::replace(v, RuntimeValue::Unit)));
+    }
+}
+
 #[inline(never)]
 fn new_closure(function: Name, captured: &mut [RuntimeValue]) -> RuntimeValue {
     let captured = captured
@@ -439,7 +412,7 @@ fn part_of(
     }
 }
 
-/// Replaces a part [`find_place`] does not reach, as the other VM does.
+/// Replaces a part [`find_place`] does not reach.
 #[inline(never)]
 fn set_place(
     root: &mut RuntimeValue,
@@ -465,28 +438,7 @@ fn path_of<'a>(steps: &[Step], keys: &[RuntimeValue], f: &'a FlatFn) -> Vec<Key<
 }
 
 impl Executor {
-    /// How many functions run as flat code, of how many.
-    #[doc(hidden)]
-    pub fn flat_functions(&self) -> (usize, usize) {
-        (self.flat.covered().0, self.program.functions.len())
-    }
-
-    /// How many bodies that are not functions (derived values, handlers,
-    /// watches, initialization) run as flat code, of how many.
-    #[doc(hidden)]
-    pub fn flat_bodies(&self) -> (usize, usize) {
-        let program = &self.program;
-        let derived = |n: &&flux_ir::IrNode| n.kind == flux_ir::NodeKind::Derived;
-        let templates = program.templates.iter().map(|t| t.init_stmts.len());
-        let all = program.nodes.iter().filter(derived).count()
-            + program.watches.len()
-            + program.on_handlers.len()
-            + program.init_stmts.len()
-            + templates.sum::<usize>();
-        (self.flat.covered().1, all)
-    }
-
-    /// Runs function or other body `index`, which has flat code. The caller
+    /// Runs function or other body `index`. The caller
     /// has counted the call; `args` are as many as its parameters.
     pub(super) fn run_flat(&mut self, index: usize, args: &[RuntimeValue]) -> RuntimeValue {
         let mut stack = self.flat_stacks.pop().unwrap_or_default();
@@ -496,12 +448,12 @@ impl Executor {
     }
 
     pub(super) fn keep_flat_stack(&mut self, stack: FlatStack) {
-        if self.flat_stacks.len() < super::LOCALS_POOL_LIMIT {
+        if self.flat_stacks.len() < STACKS_KEPT {
             self.flat_stacks.push(stack);
         }
     }
 
-    /// Whether a call of function `callee`, which has flat code, takes a
+    /// Whether a call of function `callee` takes a
     /// frame of the running loop.
     #[inline(always)]
     pub(super) fn calls_here(&self, code: &FlatCode, callee: usize) -> bool {
@@ -911,7 +863,7 @@ impl Executor {
                 },
                 Op::Drop { a, n } => span!(a, usize::from(n)).fill(RuntimeValue::Unit),
                 Op::Small { d, k } => put_int!(d, i64::from(k)),
-                Op::Const { d, k } => put!(d, code.consts[usize::from(k)].clone()),
+                Op::Const { d, k } => put!(d, code.consts[k as usize].clone()),
 
                 Op::Add { d, a, b } => match (&at!(a), &at!(b)) {
                     // Only a string's owner may be written: a temporary, or
@@ -1019,6 +971,9 @@ impl Executor {
                         .map(|v| std::mem::replace(v, RuntimeValue::Unit))
                         .collect();
                     put!(d, RuntimeValue::array(items));
+                }
+                Op::Extend { d, a, n } => {
+                    extend(&mut r!(d), span!(a, usize::from(n)));
                 }
                 Op::Index { d, a, i } => {
                     if let (RuntimeValue::Array(items), &int64!(at)) = (&at!(a), &at!(i)) {

@@ -1,485 +1,23 @@
-//! Stack-machine expression evaluation and function dispatch (including the
-//! higher-order builtins `map` / `filter` / `reduce` that call back into user code).
-
-use flux_ir::Inst;
+//! Calls: of user functions, the library, and the library's functions that
+//! take a function (`map`, `filter`, `reduce`, ...).
 
 use crate::graph::RuntimeValue;
-use crate::vm::{
-    debug_assert_vm, is_bound, resolve_load, stack_pop, stack_pop_opt, stack_pop_opt_with,
-    stack_pop_with,
-};
-
-use flux_value::NumOp;
+use crate::vm::debug_assert_vm;
 
 use super::flat::FlatStack;
-use super::values::{
-    arith_binop, cmp, display_fn_name, eq_binop, extract_variant_payload, index_value, to_runtime,
-    variant_tag_eq,
-};
-use super::{Executor, FlowControl, Function, Locals};
+use super::values::display_fn_name;
+use super::{Executor, Function};
 
 /// A function value, found once and then called any number of times.
 pub(super) struct Callback<'a> {
     name: &'a str,
     /// A closure's captures, which its function takes after its own parameters.
     captured: &'a [RuntimeValue],
-    /// Its flat code's number, if it has any, and registers to run it on.
+    /// Its number, unless it is a library function, and registers to run it on.
     flat: Option<(usize, FlatStack)>,
 }
 
 impl Executor {
-    pub(super) fn eval_expr(&mut self, code: &[Inst], locals: &mut Locals) -> RuntimeValue {
-        // Reuse an operand stack: allocating one per expression dominated
-        // tight loops.
-        let mut stack = self.stack_pool.pop().unwrap_or_default();
-        let value = self.eval_on_stack(code, locals, &mut stack);
-        stack.clear();
-        self.stack_pool.push(stack);
-        value
-    }
-
-    fn eval_on_stack(
-        &mut self,
-        code: &[Inst],
-        locals: &mut Locals,
-        stack: &mut Vec<RuntimeValue>,
-    ) -> RuntimeValue {
-        for inst in code {
-            // A runtime error aborts evaluation; nested evaluations (calls,
-            // short-circuit operands) surface here on the next instruction.
-            if self.trap.is_some() || self.pending_flow.is_some() {
-                return RuntimeValue::Unit;
-            }
-            match inst {
-                Inst::Const(v) => stack.push(to_runtime(v)),
-                Inst::Load(name) => match self.load_global(name) {
-                    Some(v) => stack.push(v),
-                    None => return self.unbound(name),
-                },
-                // Locals are never reactive dependencies; an unbound slot
-                // reads the name as a global, like `Load`.
-                Inst::LoadLocal { slot, name } => match locals.get(*slot) {
-                    Some(v) => stack.push(v.clone()),
-                    None => match self.load_global(name) {
-                        Some(v) => stack.push(v),
-                        None => return self.unbound(name),
-                    },
-                },
-                Inst::Block(stmts) => {
-                    let (value, flow) = self.run_stmts_flow(stmts, locals);
-                    if self.trap.is_some() {
-                        return RuntimeValue::Unit;
-                    }
-                    if flow != FlowControl::None {
-                        // Unwinds to the statement that holds this expression.
-                        self.pending_flow = Some((value, flow));
-                        return RuntimeValue::Unit;
-                    }
-                }
-                Inst::Index => {
-                    let index = stack_pop(stack, "Index index");
-                    let base = stack_pop(stack, "Index array");
-                    match index_value(&base, &index) {
-                        Ok(v) => stack.push(v),
-                        Err(e) => {
-                            self.raise(e);
-                            return RuntimeValue::Unit;
-                        }
-                    }
-                }
-                Inst::Try => match stack_pop(stack, "Try") {
-                    RuntimeValue::Ok(v) | RuntimeValue::Option(Some(v)) => stack.push(*v),
-                    // `Err(e)` / `None` is the function's result.
-                    failed => {
-                        self.pending_flow = Some((failed, FlowControl::Return));
-                        return RuntimeValue::Unit;
-                    }
-                },
-                Inst::Member(name) => {
-                    let handle = stack_pop(stack, "Member instance");
-                    let value = self.read_member(&handle, name);
-                    stack.push(value);
-                }
-                Inst::Construct { template, argc } => {
-                    let at = stack.len().saturating_sub(*argc);
-                    let args = stack.split_off(at);
-                    let value = self.construct(*template as usize, args);
-                    stack.push(value);
-                }
-                Inst::CallMember { name, argc } => {
-                    let at = stack.len().saturating_sub(*argc);
-                    let args = stack.split_off(at);
-                    let value = self.call_member(name, &args);
-                    stack.push(value);
-                }
-                Inst::Take(name) => match self.load_global(name) {
-                    Some(v) => stack.push(v),
-                    None => return self.unbound(name),
-                },
-                Inst::TakeLocal { slot, name } => match locals.take(*slot) {
-                    Some(v) => stack.push(v),
-                    None => match self.load_global(name) {
-                        Some(v) => stack.push(v),
-                        None => return self.unbound(name),
-                    },
-                },
-                Inst::Add | Inst::Sub | Inst::Mul | Inst::Div | Inst::Rem => {
-                    let op = match inst {
-                        Inst::Add => NumOp::Add,
-                        Inst::Sub => NumOp::Sub,
-                        Inst::Mul => NumOp::Mul,
-                        Inst::Div => NumOp::Div,
-                        _ => NumOp::Rem,
-                    };
-                    if let Err(e) = arith_binop(stack, op) {
-                        self.raise(e);
-                        return RuntimeValue::Unit;
-                    }
-                }
-                Inst::Neg => {
-                    let v = stack_pop(stack, "Neg");
-                    match flux_value::negate(&v) {
-                        Ok(n) => stack.push(n),
-                        Err(e) => {
-                            self.raise(e);
-                            return RuntimeValue::Unit;
-                        }
-                    }
-                }
-                Inst::BitAnd | Inst::BitOr | Inst::BitXor | Inst::Shl | Inst::Shr => {
-                    let op = match inst {
-                        Inst::BitAnd => flux_value::BitOp::And,
-                        Inst::BitOr => flux_value::BitOp::Or,
-                        Inst::BitXor => flux_value::BitOp::Xor,
-                        Inst::Shl => flux_value::BitOp::Shl,
-                        _ => flux_value::BitOp::Shr,
-                    };
-                    let b = stack_pop(stack, "bit rhs");
-                    let a = stack_pop(stack, "bit lhs");
-                    match flux_value::bitwise(op, &a, &b) {
-                        Ok(v) => stack.push(v),
-                        Err(e) => {
-                            self.raise(e);
-                            return RuntimeValue::Unit;
-                        }
-                    }
-                }
-                Inst::BitNot => {
-                    let v = stack_pop(stack, "BitNot");
-                    match flux_value::bit_not(&v) {
-                        Ok(n) => stack.push(n),
-                        Err(e) => {
-                            self.raise(e);
-                            return RuntimeValue::Unit;
-                        }
-                    }
-                }
-                Inst::Not => {
-                    let v = stack_pop(stack, "Not");
-                    if let Some(b) = v.as_bool() {
-                        stack.push(RuntimeValue::Bool(!b));
-                    } else {
-                        debug_assert_vm(false, &format!("Not: expected bool value, got {v:?}"));
-                    }
-                }
-                Inst::CmpEq => eq_binop(stack, false),
-                Inst::CmpNe => eq_binop(stack, true),
-                Inst::CmpLt => cmp(stack, |o| o.is_lt()),
-                Inst::CmpLe => cmp(stack, |o| o.is_le()),
-                Inst::CmpGt => cmp(stack, |o| o.is_gt()),
-                Inst::CmpGe => cmp(stack, |o| o.is_ge()),
-                Inst::ShortAnd(right) => {
-                    let a = stack_pop(stack, "ShortAnd lhs")
-                        .as_bool()
-                        .unwrap_or_else(|| {
-                            debug_assert_vm(false, "ShortAnd: expected bool on stack");
-                            false
-                        });
-                    if a {
-                        stack.push(self.eval_expr(right, locals));
-                    } else {
-                        stack.push(RuntimeValue::Bool(false));
-                    }
-                }
-                Inst::ShortOr(right) => {
-                    let a = stack_pop(stack, "ShortOr lhs")
-                        .as_bool()
-                        .unwrap_or_else(|| {
-                            debug_assert_vm(false, "ShortOr: expected bool on stack");
-                            false
-                        });
-                    if a {
-                        stack.push(RuntimeValue::Bool(true));
-                    } else {
-                        stack.push(self.eval_expr(right, locals));
-                    }
-                }
-                Inst::LazyIf {
-                    then_branch,
-                    else_branch,
-                } => {
-                    let cond = stack_pop(stack, "LazyIf cond")
-                        .as_bool()
-                        .unwrap_or_else(|| {
-                            debug_assert_vm(false, "LazyIf: expected bool condition");
-                            false
-                        });
-                    if cond {
-                        stack.push(self.eval_expr(then_branch, locals));
-                    } else {
-                        stack.push(self.eval_expr(else_branch, locals));
-                    }
-                }
-                Inst::Select => {
-                    let else_v = stack_pop_opt(stack, "Select else");
-                    let then_v = stack_pop_opt(stack, "Select then");
-                    let cond = stack_pop(stack, "Select cond")
-                        .as_bool()
-                        .unwrap_or_else(|| {
-                            debug_assert_vm(false, "Select: expected bool condition");
-                            false
-                        });
-                    let picked = if cond { then_v } else { else_v };
-                    if let Some(v) = picked {
-                        stack.push(v);
-                    } else {
-                        debug_assert_vm(false, "Select: missing branch value on stack");
-                    }
-                }
-                Inst::CallValue { argc } => {
-                    let args = stack.split_off(stack.len().saturating_sub(*argc));
-                    let callee = stack_pop(stack, "CallValue function");
-                    let Some(mut callback) = self.callback(&callee, args.len()) else {
-                        debug_assert_vm(false, &format!("CallValue: not a function: {callee:?}"));
-                        self.raise(flux_value::ArithError::Internal);
-                        return RuntimeValue::Unit;
-                    };
-                    let result = self.call_callback(&mut callback, &args);
-                    self.done_with(callback);
-                    if self.trap.is_some() || self.pending_flow.is_some() {
-                        return RuntimeValue::Unit;
-                    }
-                    stack.push(result);
-                }
-                Inst::Call { name, argc } | Inst::CallOnSource { name, argc, .. } => {
-                    debug_assert_vm(stack.len() >= *argc, "stack underflow in Call arguments");
-                    let mut args = stack.split_off(stack.len().saturating_sub(*argc));
-                    // `xs = push(xs, v)` on a source: if the source still holds
-                    // this array, it lets go, so the call below changes it in
-                    // place; the assignment stores the result back. (No code
-                    // runs in between that could read the source.)
-                    if let Inst::CallOnSource { source, .. } = inst {
-                        self.release_source(source, args.first());
-                    }
-                    // `base with { x: v }`: `(base, "x", v, ...)`; the struct
-                    // is copied only if something else holds it.
-                    if name == flux_ir::WITH_FIELDS {
-                        let mut parts = args.into_iter();
-                        let mut base = parts.next().unwrap_or(RuntimeValue::Unit);
-                        if let RuntimeValue::UserStruct(s) = &mut base {
-                            let fields = &mut std::sync::Arc::make_mut(s).fields;
-                            while let (Some(RuntimeValue::String(field)), Some(value)) =
-                                (parts.next(), parts.next())
-                            {
-                                fields.insert(&field, value);
-                            }
-                        } else {
-                            debug_assert_vm(false, &format!("`with` on {base:?}"));
-                        }
-                        stack.push(base);
-                        continue;
-                    }
-                    // Builtin `push` on an array: append in place. `make_mut`
-                    // copies only if the array is still shared, so value
-                    // semantics are unchanged.
-                    if name == "push" && args.len() == 2 && !self.functions.contains_key(name) {
-                        if let [RuntimeValue::Array(_), _] = args.as_slice() {
-                            let value = args.pop().unwrap_or(RuntimeValue::Unit);
-                            if let Some(RuntimeValue::Array(mut items)) = args.pop() {
-                                if items.len() as u64 >= flux_value::MAX_COLLECTION_LEN {
-                                    self.raise(flux_value::ArithError::AllocationLimit);
-                                    return RuntimeValue::Unit;
-                                }
-                                std::sync::Arc::make_mut(&mut items).push(value);
-                                stack.push(RuntimeValue::Array(items));
-                            }
-                            continue;
-                        }
-                    }
-                    // Builtin `set` on an array: replace in place (copy only if
-                    // shared), like `push`.
-                    if name == "set" && args.len() == 3 && !self.functions.contains_key(name) {
-                        if let [RuntimeValue::Map(_), _, _] = args.as_slice() {
-                            let value = args.pop().unwrap_or(RuntimeValue::Unit);
-                            let key_value = args.pop().unwrap_or(RuntimeValue::Unit);
-                            if let (Some(RuntimeValue::Map(mut entries)), Some(key)) =
-                                (args.pop(), flux_value::MapKey::of(&key_value))
-                            {
-                                if !entries.contains_key(&key)
-                                    && entries.len() as u64 >= flux_value::MAX_COLLECTION_LEN
-                                {
-                                    self.raise(flux_value::ArithError::AllocationLimit);
-                                    return RuntimeValue::Unit;
-                                }
-                                std::sync::Arc::make_mut(&mut entries)
-                                    .insert(key, (key_value, value));
-                                stack.push(RuntimeValue::Map(entries));
-                            }
-                            continue;
-                        }
-                        if let [RuntimeValue::Array(_), _, _] = args.as_slice() {
-                            let value = args.pop().unwrap_or(RuntimeValue::Unit);
-                            let index = args.pop().and_then(|i| i.as_int());
-                            if let Some(RuntimeValue::Array(mut items)) = args.pop() {
-                                let Some(i) = index
-                                    .and_then(|i| usize::try_from(i).ok())
-                                    .filter(|&i| i < items.len())
-                                else {
-                                    self.raise(flux_value::ArithError::IndexOutOfBounds);
-                                    return RuntimeValue::Unit;
-                                };
-                                std::sync::Arc::make_mut(&mut items)[i] = value;
-                                stack.push(RuntimeValue::Array(items));
-                            }
-                            continue;
-                        }
-                    }
-                    let result = self.call_function(name, &args);
-                    stack.push(result);
-                }
-                Inst::Cast { ty } => {
-                    let val = stack_pop_with(stack, || format!("Cast as {ty}"));
-                    match flux_value::cast(&val, ty) {
-                        Ok(v) => stack.push(v),
-                        Err(e) => {
-                            self.raise(e);
-                            return RuntimeValue::Unit;
-                        }
-                    }
-                }
-                Inst::MakeArray(count) => {
-                    let mut items = Vec::with_capacity(*count);
-                    for i in 0..*count {
-                        items.push(stack_pop_with(stack, || format!("MakeArray element {i}")));
-                    }
-                    items.reverse();
-                    stack.push(RuntimeValue::array(items));
-                }
-                Inst::EnumTagEq(variant) => {
-                    let val = stack_pop_opt_with(stack, || format!("EnumTagEq `{variant}`"));
-                    let matches = variant_tag_eq(val.as_ref(), variant);
-                    stack.push(RuntimeValue::Bool(matches));
-                }
-                Inst::VariantTagEq(variant) => {
-                    let val = stack_pop_opt_with(stack, || format!("VariantTagEq `{variant}`"));
-                    let matches = variant_tag_eq(val.as_ref(), variant);
-                    stack.push(RuntimeValue::Bool(matches));
-                }
-                Inst::VariantPayloadGet { field } => {
-                    let val = stack_pop_opt(stack, "VariantPayloadGet");
-                    let extracted = extract_variant_payload(val.as_ref(), field.as_deref());
-                    stack.push(extracted);
-                }
-                Inst::BindLocal { name, slot } => {
-                    let val = stack_pop_with(stack, || format!("BindLocal `{name}`"));
-                    locals.set(*slot, val);
-                }
-                Inst::MakeUserEnum {
-                    type_name,
-                    variant,
-                    has_payload,
-                } => {
-                    let payload = if *has_payload { stack.pop() } else { None };
-                    stack.push(RuntimeValue::user_enum(*type_name, *variant, payload));
-                }
-                Inst::MakeUserStruct { type_name, fields } => {
-                    if stack.len() < fields.len() {
-                        debug_assert_vm(
-                            false,
-                            &format!("MakeUserStruct `{type_name}`: stack underflow"),
-                        );
-                    }
-                    let start = stack.len().saturating_sub(fields.len());
-                    let built = flux_value::Fields::from_pairs(
-                        fields.iter().copied().zip(stack.drain(start..)),
-                    );
-                    stack.push(RuntimeValue::user_struct(*type_name, built));
-                }
-                Inst::MakeClosure { name, captures } => {
-                    let start = stack.len().saturating_sub(*captures);
-                    let captured = stack.split_off(start);
-                    stack.push(RuntimeValue::Closure(std::sync::Arc::new(
-                        flux_value::ClosureValue {
-                            function: name.as_str().into(),
-                            captured,
-                        },
-                    )));
-                }
-                Inst::FieldGet(field) => {
-                    let val = stack_pop_with(stack, || format!("FieldGet `{field}`"));
-                    if let RuntimeValue::UserStruct(s) = val {
-                        match s.fields.get(field) {
-                            Some(v) => stack.push(v.clone()),
-                            None => {
-                                debug_assert_vm(
-                                    false,
-                                    &format!("FieldGet: field `{field}` not found on struct"),
-                                );
-                                stack.push(RuntimeValue::Unit);
-                            }
-                        }
-                    } else {
-                        debug_assert_vm(
-                            false,
-                            &format!("FieldGet `{field}`: expected UserStruct, got {val:?}"),
-                        );
-                        stack.push(RuntimeValue::Unit);
-                    }
-                }
-            }
-        }
-        match stack.pop() {
-            Some(v) => v,
-            None => {
-                debug_assert_vm(
-                    !code.is_empty(),
-                    "expression bytecode finished with empty stack",
-                );
-                RuntimeValue::Unit
-            }
-        }
-    }
-
-    /// A name with no value at run time is a compiler bug: stop with an
-    /// internal error rather than continue with `()`.
-    /// A binding, function, or builtin by name, recording a reactive read;
-    /// `None` if nothing has that name.
-    fn load_global(&mut self, name: &str) -> Option<RuntimeValue> {
-        // A component's member: the receiver's.
-        if self.receiver.is_some() && name.starts_with("__live_") {
-            if let Some(id) = self.member_node(name) {
-                self.record_dep(id);
-                self.refresh(id);
-                return Some(self.graph.get(id).clone());
-            }
-        }
-        // One lookup serves the dependency record, the refresh, and the read.
-        if let Some(&id) = self.graph.name_to_id.get(name) {
-            self.record_dep(id);
-            self.refresh(id);
-            return Some(self.graph.get(id).clone());
-        }
-        is_bound(name, &self.graph, &self.functions)
-            .then(|| resolve_load(name, &self.graph, &self.functions))
-    }
-
-    /// Empties source `name` if it holds the same array or map as `arg`.
-    fn release_source(&mut self, name: &str, arg: Option<&RuntimeValue>) {
-        if let Some(id) = self.resolve_node(name) {
-            self.let_go(id, arg);
-        }
-    }
-
     pub(super) fn let_go(&mut self, id: crate::graph::NodeId, arg: Option<&RuntimeValue>) {
         let held = &mut self.graph.nodes[id.0 as usize].value;
         let same = match (&*held, arg) {
@@ -492,14 +30,14 @@ impl Executor {
         }
     }
 
-    pub(super) fn unbound(&mut self, name: &str) -> RuntimeValue {
-        debug_assert_vm(false, &format!("unbound name `{name}` at runtime"));
+    /// A name with no value at run time: a host gave too few values, or a
+    /// compiler bug. An internal error, rather than going on with `()`.
+    pub(super) fn unbound(&mut self, name: &str) {
         self.raise(flux_value::ArithError::Internal);
         if let Some(trap) = self.trap.as_mut() {
             trap.detail
                 .get_or_insert_with(|| format!("unbound name `{}`", name.replace('\0', "")));
         }
-        RuntimeValue::Unit
     }
 
     /// The function that `value` is, ready to be called with `argc` arguments.
@@ -516,7 +54,7 @@ impl Executor {
         let flat = self
             .functions
             .get(name)
-            .filter(|f| self.flat.has(f.index) && f.params.len() == argc + captured.len())
+            .filter(|f| f.params.len() == argc + captured.len())
             .map(|f| f.index);
         Some(Callback {
             name,
@@ -755,12 +293,6 @@ impl Executor {
         result
     }
 
-    #[cold]
-    #[inline(never)]
-    fn note_call_failure(&mut self, name: &str) {
-        self.push_trace_frame(display_fn_name(name), None);
-    }
-
     fn run_user_fn(&mut self, name: &str, func: &Function, args: &[RuntimeValue]) -> RuntimeValue {
         // Compiled code does not report what it reads, and a derived value being
         // tracked depends on the reads of what it calls.
@@ -778,23 +310,12 @@ impl Executor {
                 None => {}
             }
         }
-        if self.flat.has(func.index) && args.len() == func.params.len() {
-            return self.run_flat(func.index, args);
+        if let Some(param) = func.params.get(args.len()) {
+            self.unbound(param);
+            self.push_trace_frame(display_fn_name(name), None);
+            return RuntimeValue::Unit;
         }
-        let mut locals = self.locals_pool.pop().unwrap_or_default();
-        // Parameters are slots `0..n`.
-        for (slot, arg) in (0..func.params.len() as u32).zip(args.iter()) {
-            locals.set(slot, arg.clone());
-        }
-        let (value, _) = self.run_stmts_flow(&func.body, &mut locals);
-        if self.trap.is_some() {
-            self.note_call_failure(name);
-        }
-        locals.clear();
-        if self.locals_pool.len() < super::LOCALS_POOL_LIMIT {
-            self.locals_pool.push(locals);
-        }
-        value
+        self.run_flat(func.index, &args[..func.params.len()])
     }
 }
 

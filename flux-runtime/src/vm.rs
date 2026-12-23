@@ -1,84 +1,13 @@
-//! VM invariants and debug checks for stack-machine execution.
-//!
-//! In debug builds, invalid bytecode or stack misuse triggers `debug_assert!`.
-//! Release builds keep the previous fallbacks (`Unit`, empty stack) for resilience.
+//! VM invariants: checks of a program before it runs, and debug checks while
+//! it does. Release builds go on with a fallback (`()`) instead.
 
 use std::collections::HashSet;
 
 use flux_ir::{CompiledProgram, Inst, IrStmt, NodeKind};
 
-use crate::graph::{ReactiveGraph, RuntimeValue};
-
 #[inline]
 pub(crate) fn debug_assert_vm(cond: bool, msg: &str) {
     debug_assert!(cond, "flux VM invariant violated: {msg}");
-}
-
-pub(crate) fn stack_pop(stack: &mut Vec<RuntimeValue>, context: &str) -> RuntimeValue {
-    if let Some(v) = stack.pop() {
-        v
-    } else {
-        debug_assert_vm(false, &format!("stack underflow during {context}"));
-        RuntimeValue::Unit
-    }
-}
-
-/// [`stack_pop`] with a context built only on underflow: formatting it on
-/// every pop allocated on the hot path (`match`, struct fields, locals).
-pub(crate) fn stack_pop_with(
-    stack: &mut Vec<RuntimeValue>,
-    context: impl FnOnce() -> String,
-) -> RuntimeValue {
-    stack_pop_opt_with(stack, context).unwrap_or(RuntimeValue::Unit)
-}
-
-pub(crate) fn stack_pop_opt_with(
-    stack: &mut Vec<RuntimeValue>,
-    context: impl FnOnce() -> String,
-) -> Option<RuntimeValue> {
-    let v = stack.pop();
-    if v.is_none() {
-        debug_assert_vm(false, &format!("stack underflow during {}", context()));
-    }
-    v
-}
-
-pub(crate) fn stack_pop_opt(stack: &mut Vec<RuntimeValue>, context: &str) -> Option<RuntimeValue> {
-    if let Some(v) = stack.pop() {
-        Some(v)
-    } else {
-        debug_assert_vm(false, &format!("stack underflow during {context}"));
-        None
-    }
-}
-
-pub(crate) fn resolve_load(
-    name: &str,
-    graph: &ReactiveGraph,
-    functions: &rustc_hash::FxHashMap<String, std::sync::Arc<crate::exec::Function>>,
-) -> RuntimeValue {
-    if let Some(v) = graph.get_by_name(name) {
-        return v.clone();
-    }
-    if functions.contains_key(name) || flux_std::is_builtin_fn(name) {
-        return RuntimeValue::string(name.to_string());
-    }
-    debug_assert_vm(
-        false,
-        &format!("undefined variable `{name}` at runtime (compiler bug or corrupt bytecode)"),
-    );
-    RuntimeValue::Unit
-}
-
-/// Whether `resolve_load` finds `name` (a binding or function).
-pub(crate) fn is_bound(
-    name: &str,
-    graph: &ReactiveGraph,
-    functions: &rustc_hash::FxHashMap<String, std::sync::Arc<crate::exec::Function>>,
-) -> bool {
-    graph.get_by_name(name).is_some()
-        || functions.contains_key(name)
-        || flux_std::is_builtin_fn(name)
 }
 
 /// Names a piece of code may load: the program's, shared, plus its locals.

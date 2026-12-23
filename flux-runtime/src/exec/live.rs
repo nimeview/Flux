@@ -16,10 +16,10 @@ use flux_value::{Fields, Payload};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use flux_ir::{NodeKind as IrNodeKind, StmtBlock};
+use flux_ir::NodeKind as IrNodeKind;
 use flux_value::{InstanceMailbox, InstanceRef};
 
-use super::{Executor, LOCALS_POOL_LIMIT};
+use super::Executor;
 use crate::graph::{NodeId, RuntimeValue};
 
 /// One instance of a component.
@@ -113,6 +113,8 @@ impl LiveState {
     }
 }
 
+// What the VM's loop calls stays out of it (`inline(never)`): in a longer
+// loop every instruction runs slower.
 impl Executor {
     /// The node a member name means for the current receiver.
     pub(super) fn member_node(&self, name: &str) -> Option<NodeId> {
@@ -164,17 +166,9 @@ impl Executor {
         result
     }
 
-    /// `a.n`: the current value of member `name` of instance `handle`, read
-    /// like a binding (a dependency of the value being computed).
-    pub(super) fn read_member(&mut self, handle: &RuntimeValue, name: &str) -> RuntimeValue {
-        let Some(&member) = self.live.member_names.get(name) else {
-            self.raise(flux_value::ArithError::Internal);
-            return RuntimeValue::Unit;
-        };
-        self.read_member_at(handle, member)
-    }
-
-    /// `read_member` of the member `program.nodes[member]`.
+    /// `a.n`: the current value of member `program.nodes[member]` of instance
+    /// `handle`, read like a binding (a dependency of the value being computed).
+    #[inline(never)]
     pub(super) fn read_member_at(&mut self, handle: &RuntimeValue, member: usize) -> RuntimeValue {
         let node = match handle {
             RuntimeValue::Instance(instance) => self.node_in(instance.id, member),
@@ -189,19 +183,9 @@ impl Executor {
         self.graph.get(id).clone()
     }
 
-    /// `a.f(…)`: calls the component's function `name` on the instance that
+    /// `a.f(…)`: calls the component's function `func` on the instance that
     /// `args[0]` is.
-    pub(super) fn call_member(&mut self, name: &str, args: &[RuntimeValue]) -> RuntimeValue {
-        let Some(RuntimeValue::Instance(instance)) = args.first() else {
-            self.raise(flux_value::ArithError::Internal);
-            return RuntimeValue::Unit;
-        };
-        let id = instance.id;
-        // `args` keeps the instance alive while its code runs.
-        self.with_receiver(Some(id), |this| this.call_function(name, &args[1..]))
-    }
-
-    /// [`Self::call_member`] with the function at hand.
+    #[inline(never)]
     pub(super) fn call_member_fn(
         &mut self,
         func: &Arc<super::Function>,
@@ -212,12 +196,14 @@ impl Executor {
             return RuntimeValue::Unit;
         };
         let id = instance.id;
+        // `args` keeps the instance alive while its code runs.
         self.with_receiver(Some(id), |this| {
             this.call_user(&func.name, func, &args[1..])
         })
     }
 
     /// `emit a.Inc(…)`: runs instance `args[0]`'s handlers of `event`.
+    #[inline(never)]
     pub(super) fn emit_member(&mut self, event: &str, args: Vec<RuntimeValue>) {
         let Some(RuntimeValue::Instance(instance)) = args.first() else {
             self.raise(flux_value::ArithError::Internal);
@@ -277,32 +263,22 @@ impl Executor {
         values: &[RuntimeValue],
         receiver: Option<u64>,
     ) -> bool {
-        let body: Arc<StmtBlock> = self.reactive.handler_bodies[idx].clone();
-        let flat = self.flat.bodies().handlers + idx;
-        let mut locals = self.locals_pool.pop().unwrap_or_default();
-        // A handler's values are slots `0..n`.
-        let named = self.program.on_handlers[idx].params.len().min(values.len());
-        for (slot, value) in values[..named].iter().enumerate() {
-            locals.set(slot as u32, value.clone());
-        }
-        let ran_native =
-            receiver.is_none() && self.try_run_jit_on(idx, &body, &mut locals, &values[..named]);
-        if !ran_native {
-            let params = self.program.on_handlers[idx].params.len();
-            self.with_receiver(receiver, |this| {
-                if params == named && this.flat.has(flat) {
-                    this.run_flat(flat, &values[..named])
-                } else {
-                    this.run_stmts(&body, &mut locals)
-                }
-            });
+        let params = &self.program.on_handlers[idx].params;
+        // An event may carry more than the handler names.
+        let named = params.len().min(values.len());
+        let missing = params.get(named).cloned();
+        let values = &values[..named];
+        if receiver.is_some() || !self.try_run_jit_on(idx, values) {
+            let body = self.flat.bodies().handlers + idx;
+            match missing {
+                Some(param) => self.unbound(&param),
+                None => self.with_receiver(receiver, |this| {
+                    this.run_flat(body, values);
+                }),
+            }
             if self.trap.is_some() {
                 self.push_trace_frame(format!("on {}", event_shown(event)), None);
             }
-        }
-        locals.clear();
-        if self.locals_pool.len() < LOCALS_POOL_LIMIT {
-            self.locals_pool.push(locals);
         }
         if self.trap.is_some() {
             self.set_trap_context(&format!("`on {}`", event_shown(event)), None);
@@ -313,6 +289,7 @@ impl Executor {
 
     /// Makes an instance of `templates[template]` from the constructor's
     /// arguments, and returns its handle.
+    #[inline(never)]
     pub(super) fn construct(&mut self, template: usize, args: Vec<RuntimeValue>) -> RuntimeValue {
         let id = self.live.next_id;
         self.live.next_id += 1;
@@ -381,8 +358,8 @@ impl Executor {
 
         self.with_receiver(Some(id), |this| {
             let first = this.flat.bodies().templates[template];
-            for (at, stmt) in tmpl.init_stmts.iter().enumerate() {
-                this.run_init(first + at, stmt);
+            for at in 0..tmpl.init_stmts.len() {
+                this.run_flat(first + at, &[]);
                 if this.trap.is_some() {
                     this.push_trace_frame(
                         flux_value::type_display_name(&tmpl.name).to_string(),

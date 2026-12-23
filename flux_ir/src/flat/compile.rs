@@ -11,18 +11,37 @@ use flux_value::{Name, Names};
 
 use super::moves::move_last_uses;
 use super::{
-    Arith, Bits, Bodies, Cmp, FlatFn, FlatProgram, Node, Op, Place, Reg, Shape, Step, Variant, Wrap,
+    Arith, Bits, Bodies, Cmp, FlatFn, FlatProgram, Node, Op, Place, Refused, Reg, Shape, Step,
+    Variant, Wrap,
 };
 use crate::{CompiledProgram, Inst, IrStmt, IrValue, NodeKind, PlaceOp, PlaceStep};
 use crate::{SourceLoc, StmtBlock};
 
-/// The function needs the tree-walking VM.
-struct Unsupported;
+/// Why code cannot be compiled.
+enum Stop {
+    /// A number in it does not fit its instruction.
+    TooLarge,
+    /// Lowering does not produce such code.
+    Unsupported,
+}
 
-type Result<T = ()> = std::result::Result<T, Unsupported>;
+impl From<std::num::TryFromIntError> for Stop {
+    fn from(_: std::num::TryFromIntError) -> Self {
+        Stop::TooLarge
+    }
+}
 
-/// Compiles every function and every other body it can; the others are `None`.
-pub fn compile(program: &CompiledProgram) -> FlatProgram {
+type Result<T = ()> = std::result::Result<T, Stop>;
+
+/// A longer array literal is built in pieces of this many elements, so that
+/// its length is not bounded by the number of registers.
+const PIECE: usize = 1024;
+
+/// The highest instruction a conditional jump can name.
+const NEAR: usize = u16::MAX as usize;
+
+/// Compiles every function and every other body that has code.
+pub fn compile(program: &CompiledProgram) -> std::result::Result<FlatProgram, Refused> {
     let mut out = FlatProgram {
         nodes: program.nodes.len(),
         templates: program.templates.len(),
@@ -56,10 +75,14 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
         if member_events.contains(node.name.as_str()) {
             continue;
         }
-        if let Ok(n) = u16::try_from(at) {
-            let own = members.contains(&at);
-            nodes.insert(node.name.as_str(), Node { own, n });
-        }
+        let Ok(n) = u16::try_from(at) else {
+            return Err(Refused {
+                name: node.name.clone(),
+                too_large: true,
+            });
+        };
+        let own = members.contains(&at);
+        nodes.insert(node.name.as_str(), Node { own, n });
     }
     let scope = Scope {
         program,
@@ -67,6 +90,7 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
         nodes,
     };
     let mut tables = Tables::default();
+    let mut refused = None;
     let mut add = |name: &str, params: usize, keeps_args: bool, code: Code<'_>| {
         if matches!(code, Code::None) {
             out.fns.push(None);
@@ -78,7 +102,13 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
             keeps_args,
             code,
         };
-        out.fns.push(body.compile(&scope, &mut tables).ok());
+        let compiled = body.compile(&scope, &mut tables).map_err(|stop| {
+            refused.get_or_insert_with(|| Refused {
+                name: name.to_string(),
+                too_large: matches!(stop, Stop::TooLarge),
+            });
+        });
+        out.fns.push(compiled.ok());
         out.fns.len()
     };
     let mut at = 0;
@@ -115,6 +145,9 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
             at = add(&template.name, 0, true, Code::One(stmt));
         }
     }
+    if let Some(refused) = refused {
+        return Err(refused);
+    }
     out.bodies = bodies;
     out.consts = tables.consts;
     for f in out.fns.iter_mut().flatten() {
@@ -141,7 +174,7 @@ pub fn compile(program: &CompiledProgram) -> FlatProgram {
         }
         out.fns = fns;
     }
-    out
+    Ok(out)
 }
 
 /// What a global name can mean.
@@ -171,7 +204,7 @@ struct Body<'a> {
 #[derive(Default)]
 struct Tables {
     consts: Vec<IrValue>,
-    const_ids: HashMap<ConstKey, u16>,
+    const_ids: HashMap<ConstKey, u32>,
     shapes: Vec<Shape>,
     variants: Vec<Variant>,
 }
@@ -187,7 +220,7 @@ enum ConstKey {
 }
 
 impl Tables {
-    fn constant(&mut self, v: &IrValue) -> Result<u16> {
+    fn constant(&mut self, v: &IrValue) -> Result<u32> {
         let key = match v {
             IrValue::Int(n) => ConstKey::Int(*n),
             IrValue::Float(n) => ConstKey::Float(n.to_bits()),
@@ -198,7 +231,7 @@ impl Tables {
         if let Some(&k) = self.const_ids.get(&key) {
             return Ok(k);
         }
-        let k = u16::try_from(self.consts.len()).map_err(|_| Unsupported)?;
+        let k = u32::try_from(self.consts.len())?;
         self.consts.push(v.clone());
         self.const_ids.insert(key, k);
         Ok(k)
@@ -210,14 +243,14 @@ impl Tables {
             self.variants.push(variant);
             self.variants.len() - 1
         });
-        u16::try_from(at).map_err(|_| Unsupported)
+        u16::try_from(at).map_err(Stop::from)
     }
 
     fn shape(&mut self, shape: Shape) -> Result<u16> {
         if let Some(at) = self.shapes.iter().position(|s| *s == shape) {
-            return u16::try_from(at).map_err(|_| Unsupported);
+            return u16::try_from(at).map_err(Stop::from);
         }
-        let id = u16::try_from(self.shapes.len()).map_err(|_| Unsupported)?;
+        let id = u16::try_from(self.shapes.len())?;
         self.shapes.push(shape);
         Ok(id)
     }
@@ -225,15 +258,15 @@ impl Tables {
 
 impl Body<'_> {
     fn compile(&self, scope: &Scope<'_>, tables: &mut Tables) -> Result<FlatFn> {
-        let params = u16::try_from(self.params).map_err(|_| Unsupported)?;
+        let params = u16::try_from(self.params)?;
         let mut locals = u32::from(params);
         match self.code {
             Code::Stmts(block) => count_locals(block, &mut locals),
             Code::One(stmt) => count_locals(std::slice::from_ref(stmt), &mut locals),
             Code::Expr(code) => count_code(code, &mut locals),
-            Code::None => return Err(Unsupported),
+            Code::None => return Err(Stop::Unsupported),
         }
-        let slots = u16::try_from(locals).map_err(|_| Unsupported)?;
+        let slots = u16::try_from(locals)?;
         // The caller of a function keeps its arguments until it returns, and
         // an instance's end is visible: a parameter that is written is kept
         // in a local of its own.
@@ -246,7 +279,7 @@ impl Body<'_> {
         loop {
             let known = (shared.len(), written.len());
             let kept = if keep { written.len() as u16 } else { 0 };
-            let locals = slots.checked_add(kept).ok_or(Unsupported)?;
+            let locals = slots.checked_add(kept).ok_or(Stop::TooLarge)?;
             let mut cx = Compiler {
                 scope,
                 tables,
@@ -259,6 +292,7 @@ impl Body<'_> {
                 written,
                 stack: Vec::new(),
                 code: Vec::new(),
+                jumps: Vec::new(),
                 names: Vec::new(),
                 places: Vec::new(),
                 locs: Vec::new(),
@@ -285,12 +319,10 @@ impl Body<'_> {
                     cx.tail_stmts(&StmtBlock::default())?;
                 }
                 Code::Expr(code) => cx.tail_expr(code)?,
-                Code::None => return Err(Unsupported),
-            }
-            if u16::try_from(cx.code.len()).is_err() {
-                return Err(Unsupported);
+                Code::None => return Err(Stop::Unsupported),
             }
             if (cx.shared.len(), cx.written.len()) == known {
+                cx.link()?;
                 return Ok(FlatFn {
                     name: self.name.to_string(),
                     params,
@@ -322,13 +354,13 @@ enum Operand {
     },
     Small(i16),
     Const {
-        k: u16,
+        k: u32,
         plain: bool,
     },
 }
 
-/// Which locals surely have a value here. The VM reads an unbound local's
-/// name as a global, so a function that may do that is not compiled.
+/// Which locals surely have a value here. Reading another one would be a
+/// mistake in lowering, and is refused.
 #[derive(Clone)]
 struct Bound {
     /// Unreachable: any claim holds.
@@ -379,6 +411,8 @@ struct Compiler<'a> {
     fixed: BTreeSet<Reg>,
     stack: Vec<Operand>,
     code: Vec<Op>,
+    /// Where each jump goes. The instructions get it at the end: see `link`.
+    jumps: Vec<(usize, usize)>,
     names: Vec<Name>,
     places: Vec<Place>,
     locs: Vec<Option<SourceLoc>>,
@@ -406,7 +440,7 @@ impl Compiler<'_> {
             self.names.push(name.into());
             self.names.len() - 1
         });
-        u16::try_from(at).map_err(|_| Unsupported)
+        u16::try_from(at).map_err(Stop::from)
     }
 
     fn place(&mut self, place: Place) -> Result<u16> {
@@ -415,7 +449,7 @@ impl Compiler<'_> {
             self.places.push(place);
             self.places.len() - 1
         });
-        u16::try_from(at).map_err(|_| Unsupported)
+        u16::try_from(at).map_err(Stop::from)
     }
 
     /// The temporary the next operand pushed will own.
@@ -425,7 +459,7 @@ impl Compiler<'_> {
         u16::try_from(at)
             .ok()
             .filter(|&r| r < u16::MAX - 8)
-            .ok_or(Unsupported)
+            .ok_or(Stop::TooLarge)
     }
 
     fn touch(&mut self, r: Reg) {
@@ -441,7 +475,7 @@ impl Compiler<'_> {
     }
 
     fn pop(&mut self) -> Result<Operand> {
-        self.stack.pop().ok_or(Unsupported)
+        self.stack.pop().ok_or(Stop::Unsupported)
     }
 
     fn is_plain(&self, o: Operand) -> bool {
@@ -583,26 +617,56 @@ impl Compiler<'_> {
 
     // ---- jumps ----
 
-    fn here(&mut self) -> Result<u16> {
+    fn here(&mut self) -> usize {
         self.label = self.code.len();
-        u16::try_from(self.code.len()).map_err(|_| Unsupported)
+        self.label
     }
 
-    fn patch(&mut self, jumps: &[usize]) -> Result {
-        if jumps.is_empty() {
-            return Ok(());
+    fn patch(&mut self, jumps: &[usize]) {
+        if !jumps.is_empty() {
+            let to = self.here();
+            self.aim(jumps, to);
         }
-        let to = self.here()?;
-        self.aim(jumps, to);
+    }
+
+    fn aim(&mut self, jumps: &[usize], to: usize) {
+        self.jumps.extend(jumps.iter().map(|&at| (at, to)));
+    }
+
+    /// Gives the jumps their targets. A conditional jump can name only the
+    /// first instructions of a very long function: one that goes further
+    /// goes through a plain jump, and those are put before the code.
+    fn link(&mut self) -> Result {
+        let mut far: Vec<usize> = Vec::new();
+        if self.code.len() > NEAR {
+            let conditional =
+                |&&(at, _): &&(usize, usize)| !matches!(self.code[at], Op::Jump { .. });
+            let targets = self.jumps.iter().filter(conditional).map(|&(_, to)| to);
+            far = targets.collect::<BTreeSet<_>>().into_iter().collect();
+            // The code moves by one jump per far target, and one over them.
+            let moved = far.len() + 1;
+            far.retain(|to| to + moved > NEAR);
+        }
+        let moved = if far.is_empty() { 0 } else { far.len() + 1 };
+        for &(at, to) in &self.jumps {
+            let conditional = !matches!(self.code[at], Op::Jump { .. });
+            let through = far.binary_search(&to).ok().filter(|_| conditional);
+            let to = through.map_or(to + moved, |i| i + 1);
+            self.code[at].set_target(to)?;
+        }
+        if moved > 0 {
+            let over = std::iter::once(moved);
+            let first = over.chain(far.iter().map(|to| to + moved));
+            let first = first.map(|to| {
+                Ok(Op::Jump {
+                    t: u32::try_from(to)?,
+                })
+            });
+            let first = first.collect::<Result<Vec<_>>>()?;
+            self.locs.splice(0..0, first.iter().map(|_| None));
+            self.code.splice(0..0, first);
+        }
         Ok(())
-    }
-
-    fn aim(&mut self, jumps: &[usize], to: u16) {
-        for &at in jumps {
-            if let Some(t) = self.code[at].target_mut() {
-                *t = to;
-            }
-        }
     }
 
     // ---- locals ----
@@ -623,7 +687,7 @@ impl Compiler<'_> {
         u16::try_from(slot)
             .ok()
             .filter(|&s| s < self.locals)
-            .ok_or(Unsupported)
+            .ok_or(Stop::Unsupported)
     }
 
     fn before_write(&mut self, slot: Reg) -> Result {
@@ -633,7 +697,7 @@ impl Compiler<'_> {
             self.written.insert(slot);
         }
         if self.alias.contains_key(&slot) {
-            return Err(Unsupported);
+            return Err(Stop::Unsupported);
         }
         self.settle(|o| matches!(o, Operand::Local(s) if s == slot));
         Ok(())
@@ -665,7 +729,7 @@ impl Compiler<'_> {
         if self.bound.dead || self.bound.slots[usize::from(slot)] {
             Ok(self.alias.get(&slot).copied().unwrap_or(slot))
         } else {
-            Err(Unsupported)
+            Err(Stop::Unsupported)
         }
     }
 
@@ -692,7 +756,7 @@ impl Compiler<'_> {
             _ => self.run(code)?,
         }
         if self.stack.len() != before + 1 {
-            return Err(Unsupported);
+            return Err(Stop::Unsupported);
         }
         self.pop()
     }
@@ -712,12 +776,12 @@ impl Compiler<'_> {
         self.put(a, at);
         let end = self.emit(Op::Jump { t: 0 });
         let after_then = std::mem::replace(&mut self.bound, start);
-        self.patch(skip)?;
-        self.here()?;
+        self.patch(skip);
+        self.here();
         let b = self.expr(else_branch)?;
         plain &= self.is_plain(b);
         self.put(b, at);
-        self.patch(&[end])?;
+        self.patch(&[end]);
         self.bound.join(&after_then);
         self.push_temp(plain)?;
         Ok(())
@@ -754,7 +818,7 @@ impl Compiler<'_> {
                     if decides == when {
                         late.append(&mut early);
                     } else {
-                        self.patch(&early)?;
+                        self.patch(&early);
                     }
                     self.bound.join(&skipped);
                     return Ok(late);
@@ -790,11 +854,51 @@ impl Compiler<'_> {
         Ok(vec![self.emit(Op::JumpIf { when, a, t: 0 })])
     }
 
-    /// Runs `code` as the VM does, on the compile-time stack.
+    /// Runs `code` on the compile-time stack.
     fn run(&mut self, code: &[Inst]) -> Result {
+        let long = |inst: &Inst| matches!(inst, Inst::MakeArray(n) if *n > PIECE);
+        if code.iter().any(long) {
+            return self.run_long(code);
+        }
         for inst in code {
             self.inst(inst)?;
         }
+        Ok(())
+    }
+
+    /// `run` of code with long array literals, built piece by piece.
+    fn run_long(&mut self, code: &[Inst]) -> Result {
+        let ends = piece_ends(code)?;
+        for (at, inst) in code.iter().enumerate() {
+            match inst {
+                Inst::MakeArray(n) if *n > PIECE => {
+                    let last = (n - 1) % PIECE + 1;
+                    self.piece(last, false)?;
+                }
+                _ => self.inst(inst)?,
+            }
+            // Of arrays inside one another, the inner one ends first.
+            for &first in ends.get(&at).into_iter().flatten() {
+                self.piece(PIECE, first)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the top `n` operands an array, and unless it is the `first`
+    /// piece, appends it to the one below them.
+    fn piece(&mut self, n: usize, first: bool) -> Result {
+        let a = self.gather(n)?;
+        let n = u16::try_from(n)?;
+        if first {
+            let d = self.push_temp(false)?;
+            self.emit(Op::Array { d, a, n });
+            return Ok(());
+        }
+        let Some(&Operand::Temp { reg, .. }) = self.stack.last() else {
+            return Err(Stop::Unsupported);
+        };
+        self.emit(Op::Extend { d: reg, a, n });
         Ok(())
     }
 
@@ -820,7 +924,7 @@ impl Compiler<'_> {
 
     fn arith(&mut self, op: Arith) -> Result {
         let [.., a, b] = self.stack[..] else {
-            return Err(Unsupported);
+            return Err(Stop::Unsupported);
         };
         // `+` on two strings is the only result that is not a number.
         let plain = op != Arith::Add || self.is_plain(a) || self.is_plain(b);
@@ -842,7 +946,7 @@ impl Compiler<'_> {
 
     /// Moves the top `n` operands into consecutive temporaries and pops them.
     fn gather(&mut self, n: usize) -> Result<Reg> {
-        let from = self.stack.len().checked_sub(n).ok_or(Unsupported)?;
+        let from = self.stack.len().checked_sub(n).ok_or(Stop::Unsupported)?;
         self.next()?;
         for j in from..self.stack.len() {
             let reg = self.locals + self.hidden + j as u16;
@@ -929,7 +1033,7 @@ impl Compiler<'_> {
                 let skipped = self.bound.clone();
                 let right = self.expr(right)?;
                 self.put(right, at);
-                self.patch(&[end])?;
+                self.patch(&[end]);
                 self.bound.join(&skipped);
                 self.push_temp(true)?;
             }
@@ -974,19 +1078,19 @@ impl Compiler<'_> {
             }
             Inst::MakeArray(n) => {
                 let a = self.gather(*n)?;
-                let n = u16::try_from(*n).map_err(|_| Unsupported)?;
+                let n = u16::try_from(*n)?;
                 let d = self.push_temp(false)?;
                 self.emit(Op::Array { d, a, n });
             }
             Inst::MakeUserStruct { type_name, fields } => {
                 let mut sorted = Vec::with_capacity(fields.len());
                 for (at, field) in fields.iter().enumerate() {
-                    let at = u16::try_from(at).map_err(|_| Unsupported)?;
+                    let at = u16::try_from(at)?;
                     sorted.push((*field, at));
                 }
                 sorted.sort();
                 if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
-                    return Err(Unsupported);
+                    return Err(Stop::Unsupported);
                 }
                 let s = self.tables.shape(Shape {
                     type_name: *type_name,
@@ -1052,7 +1156,7 @@ impl Compiler<'_> {
                     plain: false,
                 })?;
                 self.bound = bound;
-                self.patch(&[go_on])?;
+                self.patch(&[go_on]);
                 self.push_temp(false)?;
             }
             Inst::Cast { ty } => match ty.as_str() {
@@ -1066,20 +1170,24 @@ impl Compiler<'_> {
             Inst::Call { name, argc } => self.call(name, *argc)?,
             Inst::Load(name) | Inst::Take(name) => self.global(name)?,
             Inst::MakeClosure { name, captures } => {
-                let count = u8::try_from(*captures).map_err(|_| Unsupported)?;
+                let count = u8::try_from(*captures)?;
                 let n = self.name(name)?;
                 let a = self.gather(*captures)?;
                 let d = self.push_temp(false)?;
                 self.emit(Op::Closure { count, d, a, n });
             }
             Inst::CallValue { argc } => {
-                let n = u8::try_from(*argc).map_err(|_| Unsupported)?;
+                let n = u8::try_from(*argc)?;
                 let a = self.gather(argc + 1)?;
                 let d = self.push_temp(false)?;
                 self.emit(Op::CallValue { argc: n, d, a });
             }
             Inst::CallOnSource { name, argc, source } => {
-                let from = self.stack.len().checked_sub(*argc).ok_or(Unsupported)?;
+                let from = self
+                    .stack
+                    .len()
+                    .checked_sub(*argc)
+                    .ok_or(Stop::Unsupported)?;
                 let Node { own, n } = self.node(source)?;
                 // Always a temporary: reading a source gives one.
                 if let Some(&Operand::Temp { reg: a, .. }) = self.stack.get(from) {
@@ -1092,22 +1200,22 @@ impl Compiler<'_> {
                 self.unary(false, |d, a| Op::Member { d, a, n })?;
             }
             Inst::Construct { template, argc } => {
-                let t = u16::try_from(*template).map_err(|_| Unsupported)?;
-                let n = u8::try_from(*argc).map_err(|_| Unsupported)?;
+                let t = u16::try_from(*template)?;
+                let n = u8::try_from(*argc)?;
                 let a = self.gather(*argc)?;
                 let d = self.push_temp(false)?;
                 self.emit(Op::Construct { argc: n, d, a, t });
             }
             Inst::CallMember { name, argc } => {
-                let f = self.function(name, argc.checked_sub(1).ok_or(Unsupported)?)?;
+                let f = self.function(name, argc.checked_sub(1).ok_or(Stop::Unsupported)?)?;
                 let a = self.gather(*argc)?;
                 let d = self.push_temp(false)?;
                 self.emit(Op::CallMember { d, a, f });
             }
-            Inst::Select => return Err(Unsupported),
+            Inst::Select => return Err(Stop::Unsupported),
             // `comparison` has taken these.
             Inst::CmpEq | Inst::CmpNe | Inst::CmpLt | Inst::CmpLe | Inst::CmpGt | Inst::CmpGe => {
-                return Err(Unsupported)
+                return Err(Stop::Unsupported)
             }
         }
         Ok(())
@@ -1118,16 +1226,16 @@ impl Compiler<'_> {
     }
 
     fn node(&self, name: &str) -> Result<Node> {
-        self.scope.nodes.get(name).copied().ok_or(Unsupported)
+        self.scope.nodes.get(name).copied().ok_or(Stop::Unsupported)
     }
 
     /// The number of the user function `name`, which takes `argc` arguments.
     fn function(&self, name: &str, argc: usize) -> Result<u16> {
-        let f = *self.scope.functions.get(name).ok_or(Unsupported)?;
+        let f = *self.scope.functions.get(name).ok_or(Stop::Unsupported)?;
         if self.scope.program.functions[f].params.len() != argc {
-            return Err(Unsupported);
+            return Err(Stop::Unsupported);
         }
-        u16::try_from(f).map_err(|_| Unsupported)
+        u16::try_from(f).map_err(Stop::from)
     }
 
     /// Reads a name that is not a local: a reactive value, or a function,
@@ -1139,7 +1247,7 @@ impl Compiler<'_> {
             return Ok(());
         }
         if !self.scope.functions.contains_key(name) && !flux_std::is_builtin_fn(name) {
-            return Err(Unsupported);
+            return Err(Stop::Unsupported);
         }
         let k = self.tables.constant(&IrValue::String(name.to_string()))?;
         self.next()?;
@@ -1198,7 +1306,7 @@ impl Compiler<'_> {
             && !flux_std::is_timer_fn(name)
             && !name.starts_with(crate::EXTERN_PREFIX);
         let name = self.name(name)?;
-        let n = u8::try_from(argc).map_err(|_| Unsupported)?;
+        let n = u8::try_from(argc)?;
         let a = self.gather(argc)?;
         let d = self.push_temp(false)?;
         self.emit(if library {
@@ -1221,22 +1329,26 @@ impl Compiler<'_> {
 
     /// `base with { x: v }`: the arguments are `base`, `"x"`, `v`, ….
     fn with_fields(&mut self, argc: usize) -> Result {
-        let from = self.stack.len().checked_sub(argc).ok_or(Unsupported)?;
+        let from = self
+            .stack
+            .len()
+            .checked_sub(argc)
+            .ok_or(Stop::Unsupported)?;
         let at = self.locals + self.hidden + from as u16;
         self.next()?;
         let args = self.stack[from..].to_vec();
         let Some((base, fields)) = args.split_first() else {
-            return Err(Unsupported);
+            return Err(Stop::Unsupported);
         };
         // Constants among the values are put in place first, then the base,
         // all before the first field changes.
         let mut values = Vec::new();
         for (j, pair) in fields.chunks(2).enumerate() {
             let [Operand::Const { k, .. }, value] = pair else {
-                return Err(Unsupported);
+                return Err(Stop::Unsupported);
             };
-            let Some(IrValue::String(field)) = self.tables.consts.get(usize::from(*k)) else {
-                return Err(Unsupported);
+            let Some(IrValue::String(field)) = self.tables.consts.get(*k as usize) else {
+                return Err(Stop::Unsupported);
             };
             let field = field.clone();
             let v = self.reg(*value, at + 2 + 2 * j as u16);
@@ -1248,7 +1360,7 @@ impl Compiler<'_> {
                 steps: vec![Step::Field(field)],
                 source: None,
             })?;
-            let p = u8::try_from(p).map_err(|_| Unsupported)?;
+            let p = u8::try_from(p)?;
             self.emit(Op::SetPlace { p, a: at, i: at, v });
         }
         self.stack.truncate(from);
@@ -1284,7 +1396,7 @@ impl Compiler<'_> {
                 let start = self.bound.clone();
                 self.tail_expr(then_branch)?;
                 self.bound = start;
-                self.patch(&skip)?;
+                self.patch(&skip);
                 return self.tail_expr(else_branch);
             }
         }
@@ -1316,7 +1428,7 @@ impl Compiler<'_> {
                     let start = self.bound.clone();
                     self.tail_stmts(then_body)?;
                     self.bound = start;
-                    self.patch(&skip)?;
+                    self.patch(&skip);
                     self.tail_stmts(else_body)?;
                     self.loc = outer;
                     return Ok(());
@@ -1384,11 +1496,11 @@ impl Compiler<'_> {
                 if let Some(else_body) = else_body {
                     let end = self.emit(Op::Jump { t: 0 });
                     std::mem::swap(&mut self.bound, &mut other);
-                    self.patch(&skip)?;
+                    self.patch(&skip);
                     self.stmts(else_body)?;
-                    self.patch(&[end])?;
+                    self.patch(&[end]);
                 } else {
-                    self.patch(&skip)?;
+                    self.patch(&skip);
                 }
                 self.bound.join(&other);
                 Ok(())
@@ -1396,16 +1508,16 @@ impl Compiler<'_> {
             IrStmt::While { cond, body } => {
                 // The test sits at the bottom: one jump per iteration.
                 let enter = self.emit(Op::Jump { t: 0 });
-                let top = self.here()?;
+                let top = self.here();
                 self.begin_loop()?;
                 self.stmts(body)?;
                 let breaks = self.next_turn()?;
-                self.patch(&[enter])?;
+                self.patch(&[enter]);
                 let entry = self.bound.clone();
                 let again = self.jump(cond, true)?;
                 self.aim(&again, top);
                 if !self.bound.covers(&entry) {
-                    return Err(Unsupported);
+                    return Err(Stop::Unsupported);
                 }
                 self.bound = entry;
                 self.end_loop(breaks)
@@ -1423,13 +1535,14 @@ impl Compiler<'_> {
                 self.emit(Op::ForStart { a });
                 self.hidden += 2;
                 let enter = self.emit(Op::Jump { t: 0 });
-                let top = self.here()?;
+                let top = self.here();
                 self.begin_loop()?;
                 self.bound.slots[usize::from(d)] = true;
                 self.stmts(body)?;
                 let breaks = self.next_turn()?;
-                self.patch(&[enter])?;
-                self.emit(Op::ForNext { d, a, t: top });
+                self.patch(&[enter]);
+                let again = self.emit(Op::ForNext { d, a, t: 0 });
+                self.aim(&[again], top);
                 self.end_loop(breaks)?;
                 self.hidden -= 2;
                 self.emit(Op::Drop { a, n: 1 });
@@ -1437,15 +1550,15 @@ impl Compiler<'_> {
             }
             IrStmt::Break | IrStmt::Continue => {
                 let Some(height) = self.loops.last().map(|l| l.height) else {
-                    return Err(Unsupported);
+                    return Err(Stop::Unsupported);
                 };
                 self.drop_from(height)?;
                 let at = self.emit(Op::Jump { t: 0 });
                 let Some(l) = self.loops.last_mut() else {
-                    return Err(Unsupported);
+                    return Err(Stop::Unsupported);
                 };
                 if !self.bound.covers(&l.entry) {
-                    return Err(Unsupported);
+                    return Err(Stop::Unsupported);
                 }
                 match stmt {
                     IrStmt::Break => l.breaks.push(at),
@@ -1477,15 +1590,15 @@ impl Compiler<'_> {
                 self.assign_part(Whole::Source(source), path, *op, expr)
             }
             IrStmt::Emit { event, args } => {
-                let argc = u8::try_from(args.len()).map_err(|_| Unsupported)?;
+                let argc = u8::try_from(args.len())?;
                 let n = self.name(event)?;
                 let a = self.values(args)?;
                 self.emit(Op::Emit { argc, a, n });
                 Ok(())
             }
             IrStmt::EmitMember { event, args } => {
-                let argc = args.len().checked_sub(1).ok_or(Unsupported)?;
-                let argc = u8::try_from(argc).map_err(|_| Unsupported)?;
+                let argc = args.len().checked_sub(1).ok_or(Stop::Unsupported)?;
+                let argc = u8::try_from(argc)?;
                 let n = self.name(event)?;
                 let a = self.values(args)?;
                 self.emit(Op::EmitMember { argc, a, n });
@@ -1518,18 +1631,18 @@ impl Compiler<'_> {
     /// After a loop's body: `continue` comes here, and what was bound before
     /// the loop must be bound again. Gives the loop's `break`s.
     fn next_turn(&mut self) -> Result<Vec<usize>> {
-        let l = self.loops.pop().ok_or(Unsupported)?;
+        let l = self.loops.pop().ok_or(Stop::Unsupported)?;
         if !self.bound.covers(&l.entry) {
-            return Err(Unsupported);
+            return Err(Stop::Unsupported);
         }
-        self.patch(&l.continues)?;
+        self.patch(&l.continues);
         self.bound = l.entry;
         Ok(l.breaks)
     }
 
     fn end_loop(&mut self, breaks: Vec<usize>) -> Result {
-        self.patch(&breaks)?;
-        self.here()?;
+        self.patch(&breaks);
+        self.here();
         Ok(())
     }
 
@@ -1629,7 +1742,7 @@ impl Compiler<'_> {
             Whole::Local(a) => {
                 self.before_write(a)?;
                 self.shared.insert(a);
-                let p = u8::try_from(p).map_err(|_| Unsupported)?;
+                let p = u8::try_from(p)?;
                 self.emit(Op::SetPlace { p, a, i, v });
             }
             Whole::Source(_) => {
@@ -1654,7 +1767,7 @@ impl Compiler<'_> {
                     let (mut i, plain) = match keys.next() {
                         Some(Operand::Local(r)) => (*r, true),
                         Some(Operand::Temp { reg, plain }) => (*reg, *plain),
-                        _ => return Err(Unsupported),
+                        _ => return Err(Stop::Unsupported),
                     };
                     // Reading releases a temporary map key; the write needs
                     // it once more.
@@ -1866,5 +1979,83 @@ fn count_code(code: &[Inst], n: &mut u32) {
             }
             _ => {}
         }
+    }
+}
+
+/// For each instruction that ends a piece of a long array literal but not the
+/// literal: whether it is the literal's first piece.
+fn piece_ends(code: &[Inst]) -> Result<HashMap<usize, Vec<bool>>> {
+    let mut ends: HashMap<usize, Vec<bool>> = HashMap::new();
+    // Per value on the stack: the instruction that finished it.
+    let mut stack: Vec<usize> = Vec::new();
+    for (at, inst) in code.iter().enumerate() {
+        let (takes, gives) = effect(inst);
+        let from = stack.len().checked_sub(takes).ok_or(Stop::Unsupported)?;
+        if matches!(inst, Inst::MakeArray(n) if *n > PIECE) {
+            let values = &stack[from..];
+            for i in (PIECE..values.len()).step_by(PIECE) {
+                let first = i == PIECE;
+                ends.entry(values[i - 1]).or_default().push(first);
+            }
+        }
+        stack.truncate(from);
+        if gives {
+            stack.push(at);
+        }
+    }
+    Ok(ends)
+}
+
+/// How many values an instruction takes off the stack, and whether it leaves
+/// one there.
+fn effect(inst: &Inst) -> (usize, bool) {
+    match inst {
+        Inst::Const(_)
+        | Inst::Load(_)
+        | Inst::Take(_)
+        | Inst::LoadLocal { .. }
+        | Inst::TakeLocal { .. } => (0, true),
+        Inst::Block(_) => (0, false),
+        Inst::BindLocal { .. } => (1, false),
+        Inst::Neg
+        | Inst::Not
+        | Inst::BitNot
+        | Inst::Try
+        | Inst::Member(_)
+        | Inst::FieldGet(_)
+        | Inst::Cast { .. }
+        | Inst::EnumTagEq(_)
+        | Inst::VariantTagEq(_)
+        | Inst::VariantPayloadGet { .. }
+        | Inst::ShortAnd(_)
+        | Inst::ShortOr(_)
+        | Inst::LazyIf { .. } => (1, true),
+        Inst::Add
+        | Inst::Sub
+        | Inst::Mul
+        | Inst::Div
+        | Inst::Rem
+        | Inst::BitAnd
+        | Inst::BitOr
+        | Inst::BitXor
+        | Inst::Shl
+        | Inst::Shr
+        | Inst::CmpEq
+        | Inst::CmpNe
+        | Inst::CmpLt
+        | Inst::CmpLe
+        | Inst::CmpGt
+        | Inst::CmpGe
+        | Inst::Index => (2, true),
+        Inst::Select => (3, true),
+        Inst::MakeArray(n) => (*n, true),
+        Inst::MakeUserStruct { fields, .. } => (fields.len(), true),
+        Inst::MakeUserEnum { has_payload, .. } => (usize::from(*has_payload), true),
+        Inst::MakeClosure { captures, .. } => (*captures, true),
+        Inst::CallValue { argc } => (argc + 1, true),
+        Inst::Call { argc, .. }
+        | Inst::CallOnSource { argc, .. }
+        | Inst::CallMember { argc, .. }
+        | Inst::Construct { argc, .. } => (*argc, true),
     }
 }
