@@ -250,15 +250,18 @@ impl From<Option<Value>> for Payload {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fields {
     names: Names,
-    values: smallvec::SmallVec<[Value; 2]>,
+    /// Outside the struct exactly when there are more than two, which
+    /// compiled code relies on.
+    values: smallvec::SmallVec<[Value; layout::INSIDE]>,
 }
 
 impl Fields {
     /// Fields called `names`, with their values in that order.
     #[inline]
     pub fn new(names: Names, values: impl IntoIterator<Item = Value>) -> Self {
-        let values: smallvec::SmallVec<_> = values.into_iter().collect();
+        let values: smallvec::SmallVec<[Value; layout::INSIDE]> = values.into_iter().collect();
         assert_eq!(names.len(), values.len(), "a value for each field");
+        debug_assert_eq!(values.spilled(), values.len() > layout::INSIDE);
         Self { names, values }
     }
 

@@ -308,7 +308,7 @@ impl Executor {
         let reads_graph = self.reactive_stale() && self.graph_readers.contains(name);
         // A component's code reads the receiver's members, which compiled
         // code does not know.
-        let first = self.compiled.takes(func.index);
+        let first = self.compiled.has(func.index);
         if !first && !self.vm_only && !self.is_tracking() && !reads_graph && self.receiver.is_none()
         {
             match self

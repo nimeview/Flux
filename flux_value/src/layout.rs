@@ -5,7 +5,8 @@
 //! C would lay them out. Rust does not promise the insides of `Arc` and
 //! `Vec`, so those offsets are found by looking at real ones.
 
-use crate::{FloatWidth, IntWidth, Value};
+use crate::{Fields, FloatWidth, IntWidth, Name, Names, StructValue, Value};
+use std::mem::offset_of;
 use std::sync::Arc;
 
 /// Where the bits of a number and the pointer of anything shared are.
@@ -27,7 +28,23 @@ pub struct Layout {
     /// many there are.
     pub items: i32,
     pub len: i32,
+    /// The first byte of a struct.
+    pub structure: u8,
+    /// From the pointer of a struct: the address of its list of names
+    /// ([`Names::address`]).
+    pub names: i32,
+    /// Up to [`INSIDE`] fields are there; of more, their address is there.
+    pub inside: i32,
+    pub outside: i32,
 }
+
+/// How many fields a struct keeps inside itself.
+pub const INSIDE: usize = 2;
+/// From the pointer of an array or struct: how many values hold it, and how
+/// many weak pointers there are, plus one. Both are 1 when only one value
+/// refers to it, which may then change it.
+pub const HOLDERS: i32 = 0;
+pub const WEAK: i32 = 8;
 
 /// The first `N` bytes of `v`, all of which `v`'s variant uses.
 fn head<const N: usize>(v: &Value) -> [u8; N] {
@@ -61,12 +78,18 @@ impl Layout {
         };
         let vec = Arc::as_ptr(&items) as usize;
         let start = i32::try_from(vec.checked_sub(shared)?).ok()?;
+        // SAFETY: two words that come before what is shared.
+        let holders = unsafe { (shared as *const [usize; 2]).read() };
+        if start < 16 || holders != [2, 1] {
+            return None;
+        }
         // SAFETY: a `Vec` is three words, each of them initialized.
         let words = unsafe { (vec as *const [usize; 3]).read() };
         let place = |word: usize| {
             let at = words.iter().position(|w| *w == word)?;
             Some(start + at as i32 * 8)
         };
+        let structure = Structure::find()?;
         Some(Self {
             int64: u16::from_ne_bytes(head(&Value::Int {
                 width: IntWidth::I64,
@@ -81,6 +104,64 @@ impl Layout {
             array: array_tag,
             items: place(first)?,
             len: place(3)?,
+            structure: structure.tag,
+            names: structure.names,
+            inside: structure.inside,
+            outside: structure.outside,
+        })
+    }
+}
+
+struct Structure {
+    tag: u8,
+    names: i32,
+    inside: i32,
+    outside: i32,
+}
+
+impl Structure {
+    fn find() -> Option<Self> {
+        let make = |names: &[&str]| {
+            let names: Vec<Name> = names.iter().map(|n| Name::from(*n)).collect();
+            let values = names.iter().map(|_| Value::Unit);
+            Arc::new(StructValue {
+                type_name: names[0],
+                fields: Fields::new(Names::new(&names), values),
+            })
+        };
+        let (two, three) = (make(&["a", "b"]), make(&["a", "b", "c"]));
+        let shared = Value::UserStruct(Arc::clone(&two));
+        let [tag] = head(&shared);
+        // SAFETY: a struct's bytes from `DATA` on are its pointer.
+        let pointer = unsafe {
+            std::ptr::from_ref(&shared)
+                .cast::<u8>()
+                .add(DATA as usize)
+                .cast::<usize>()
+                .read()
+        };
+        let start = (Arc::as_ptr(&two) as usize).checked_sub(pointer)?;
+        let fields = start + offset_of!(StructValue, fields);
+        let values = fields + offset_of!(Fields, values);
+        let size = std::mem::size_of::<smallvec::SmallVec<[Value; INSIDE]>>();
+        let first = |s: &StructValue| s.fields.values.as_ptr() as usize;
+        let inside = first(&two).checked_sub(pointer)?;
+        if inside < values || inside >= values + size {
+            return None;
+        }
+        // Where a word of `three` is the address of its values.
+        let from = Arc::as_ptr(&three) as usize - start;
+        let outside = (values..values + size).step_by(8).find(|at| {
+            // SAFETY: inside the living struct, and aligned. A word that is
+            // not in use may be anything, which a volatile read allows for.
+            let word = unsafe { ((from + at) as *const usize).read_volatile() };
+            word == first(&three)
+        })?;
+        Some(Self {
+            tag,
+            names: i32::try_from(fields + offset_of!(Fields, names)).ok()?,
+            inside: i32::try_from(inside).ok()?,
+            outside: i32::try_from(outside).ok()?,
         })
     }
 }
@@ -113,6 +194,46 @@ mod tests {
             assert_eq!(shared.add(l.len as usize).cast::<usize>().read(), 2);
             let items = shared.add(l.items as usize).cast::<*const Value>().read();
             assert_eq!(*items.add(1), Value::int_i64(6));
+        }
+    }
+
+    #[test]
+    fn compiled_code_finds_fields() {
+        let l = Layout::find().unwrap();
+        for all in [
+            &["p"][..],
+            &["p", "q"],
+            &["p", "q", "r"],
+            &["p", "q", "r", "s"],
+        ] {
+            let names: Vec<Name> = all.iter().map(|n| Name::from(*n)).collect();
+            let names = Names::new(&names);
+            let values = (0..all.len()).map(|i| Value::int_i64(i as i64 + 5));
+            let mut v = Value::user_struct("P", Fields::new(names, values));
+            // Also as a copy, and after a change.
+            for change in [false, true] {
+                if let (true, Value::UserStruct(s)) = (change, &mut v) {
+                    let shared = Arc::clone(s);
+                    *Arc::make_mut(s).fields.at_mut(0).unwrap() = Value::int_i64(5);
+                    drop(shared);
+                }
+                assert_eq!(head(&v), [l.structure]);
+                // SAFETY: the offsets are those of a living struct.
+                unsafe {
+                    let word = |at: usize| (at as *const usize).read();
+                    let s = word(std::ptr::from_ref(&v) as usize + DATA as usize);
+                    assert_eq!(word(s + HOLDERS as usize), 1);
+                    assert_eq!(word(s + WEAK as usize), 1);
+                    assert_eq!(word(s + l.names as usize), names.address());
+                    let values = if all.len() > INSIDE {
+                        word(s + l.outside as usize)
+                    } else {
+                        s + l.inside as usize
+                    };
+                    let last = (values as *const Value).add(all.len() - 1);
+                    assert_eq!(*last, Value::int_i64(all.len() as i64 + 4));
+                }
+            }
         }
     }
 

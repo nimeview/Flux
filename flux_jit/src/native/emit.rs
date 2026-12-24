@@ -6,8 +6,10 @@ use std::mem::offset_of;
 use cranelift::codegen::ir::{BlockArg, FuncRef};
 use cranelift::prelude::types::{F64, I64};
 use cranelift::prelude::*;
-use flux_ir::flat::{Bits, Cmp, FlatFn, FlatProgram, Op, Reg};
-use flux_value::layout::{Layout, DATA, TRUTH};
+use flux_ir::flat::{Bits, Cmp, FlatFn, FlatProgram, Op, Reg, Shape, Step};
+use flux_ir::IrValue;
+use flux_value::layout::{Layout, DATA, HOLDERS, INSIDE, TRUTH, WEAK};
+use flux_value::Names;
 
 use super::types::{constant, writes, Facts, Held, Kind};
 use super::{Context, Helpers, DONE, DONE_ON_VM, FAILED};
@@ -25,10 +27,26 @@ pub(super) struct Input<'a> {
     pub helpers: Helpers<FuncRef>,
     pub callees: Vec<Option<FuncRef>>,
     pub fail_every: u64,
+    pub shapes: &'a [Shape],
 }
 
 fn is_number(kind: Kind) -> bool {
     matches!(kind, Kind::Int | Kind::Float)
+}
+
+/// The names of the `n`th struct that `at` goes through, and which of them is
+/// `names[name]`.
+fn field(
+    p: &FlatProgram,
+    f: &FlatFn,
+    facts: &Facts,
+    at: usize,
+    n: usize,
+    name: usize,
+) -> Option<(Names, usize)> {
+    let find = |all: Names| Some((all, all.position(f.names[name], f.hints[name].into())?));
+    let known = facts.names(at, n).and_then(find);
+    known.or_else(|| p.shapes.iter().find_map(|s| find(s.names)))
 }
 
 /// Whether instruction `at` has machine code; `compiled` names the functions
@@ -47,8 +65,32 @@ fn direct(p: &FlatProgram, f: &FlatFn, facts: &Facts, at: usize, compiled: &[boo
     match f.code[at] {
         Op::Small { .. } | Op::Jump { .. } | Op::Return { .. } => true,
         Op::Copy { .. } | Op::Take { .. } | Op::Drop { .. } | Op::Len { .. } => true,
-        Op::Array { .. } => true,
-        Op::Const { k, .. } => constant(&p.consts[k as usize]).0 != Kind::Any,
+        Op::Array { .. } | Op::Struct { .. } => true,
+        Op::Const { k, .. } => {
+            let v = &p.consts[k as usize];
+            matches!(v, IrValue::Unit) || constant(v).0 != Kind::Any
+        }
+        Op::Field { a, f: name, .. } => {
+            kind(a) == Kind::Any && field(p, f, facts, at, 0, name.into()).is_some()
+        }
+        Op::IndexField { a, i, f: name, .. } => {
+            kind(a) == Kind::Any
+                && kind(i) == Kind::Int
+                && field(p, f, facts, at, 0, name.into()).is_some()
+        }
+        Op::SetIndex { a, i, .. } => kind(a) == Kind::Any && kind(i) == Kind::Int,
+        Op::SetPlace { p: place, a, i, .. } => {
+            let place = &f.places[usize::from(place)];
+            let names = place.steps.iter().filter_map(|s| match s {
+                Step::Field(name) => Some(usize::from(*name)),
+                Step::Index => None,
+            });
+            kind(a) == Kind::Any
+                && (i..i + place.keys() as Reg).all(|i| kind(i) == Kind::Int)
+                && names
+                    .enumerate()
+                    .all(|(n, name)| field(p, f, facts, at, n, name).is_some())
+        }
         Op::Add { a, b, .. }
         | Op::Sub { a, b, .. }
         | Op::Mul { a, b, .. }
@@ -67,7 +109,7 @@ fn direct(p: &FlatProgram, f: &FlatFn, facts: &Facts, at: usize, compiled: &[boo
         Op::ToInt { a, .. } | Op::ToFloat { a, .. } => kind(a) != Kind::Any,
         Op::Sqrt { a, .. } => kind(a) == Kind::Float,
         Op::Index { a, i, .. } => kind(a) == Kind::Any && kind(i) == Kind::Int,
-        Op::Push { a, v } => kind(a) == Kind::Any && is_number(kind(v)),
+        Op::Push { a, v } => kind(a) == Kind::Any && a != v,
         Op::ForStart { a } => kind(a) == Kind::Any,
         Op::ForNext { a, .. } => {
             let [item, _] = facts.written(at);
@@ -111,6 +153,9 @@ struct Exit {
     /// Registers whose values are in memory already.
     stored: Vec<Reg>,
 }
+
+/// A value in memory: an address, and how far from there.
+type Part = (Value, i32);
 
 struct Emit<'a, 'b> {
     b: FunctionBuilder<'b>,
@@ -310,12 +355,17 @@ impl Emit<'_, '_> {
         if !self.i.facts.owns(at, r) {
             return;
         }
-        let head = self.variant(self.frame, offset(r));
+        self.release_part((self.frame, offset(r)));
+    }
+
+    /// Releases a value that may own something.
+    fn release_part(&mut self, (from, at): Part) {
+        let head = self.variant(from, at);
         let unit = i64::from(self.i.layout.unit);
         let owns = (self.b.ins()).icmp_imm(IntCC::UnsignedGreaterThan, head, unit);
         let after = self.b.create_block();
         self.unlikely(owns, |e| {
-            let address = e.address(r);
+            let address = e.b.ins().iadd_imm(from, i64::from(at));
             e.b.ins().call(e.i.helpers.release, &[address]);
             e.jump(after);
         });
@@ -329,9 +379,14 @@ impl Emit<'_, '_> {
             return;
         }
         self.release(at, d);
+        self.move_to((self.frame, offset(d)), a);
+    }
+
+    /// Moves register `a` over a value that owns nothing.
+    fn move_to(&mut self, (to, to_at): Part, a: Reg) {
         for half in [0, DATA] {
             let word = (self.b.ins()).load(I64, PLAIN, self.frame, offset(a) + half);
-            (self.b.ins()).store(PLAIN, word, self.frame, offset(d) + half);
+            self.b.ins().store(PLAIN, word, to, to_at + half);
         }
         let unit = self.word(self.i.layout.unit.into());
         self.b.ins().istore8(PLAIN, unit, self.frame, offset(a));
@@ -477,11 +532,113 @@ impl Emit<'_, '_> {
 
     /// The pointer of the array in register `a`; to `wrong` if there is none.
     fn array(&mut self, a: Reg, wrong: Block) -> Value {
-        let head = self.variant(self.frame, offset(a));
-        let array = i64::from(self.i.layout.array);
-        let other = self.b.ins().icmp_imm(IntCC::NotEqual, head, array);
+        self.shared((self.frame, offset(a)), self.i.layout.array, wrong)
+    }
+
+    /// The pointer of the array or struct in `part`; to `wrong` if there is
+    /// none.
+    fn shared(&mut self, (from, at): Part, tag: u8, wrong: Block) -> Value {
+        let head = self.variant(from, at);
+        let other = (self.b.ins()).icmp_imm(IntCC::NotEqual, head, i64::from(tag));
         self.check(other, wrong);
-        (self.b.ins()).load(I64, PLAIN, self.frame, offset(a) + DATA)
+        self.b.ins().load(I64, PLAIN, from, at + DATA)
+    }
+
+    /// Makes what `part` holds, by pointer `shared`, its own before a change:
+    /// the pointer from then on.
+    fn own(&mut self, (from, at): Part, shared: Value) -> Value {
+        // Another thread may have let go of it just now.
+        let holders = self.b.ins().iadd_imm(shared, i64::from(HOLDERS));
+        let holders = self.b.ins().atomic_load(I64, PLAIN, holders);
+        let weak = self.b.ins().load(I64, PLAIN, shared, WEAK);
+        let both = self.b.ins().bor(holders, weak);
+        let others = self.b.ins().icmp_imm(IntCC::NotEqual, both, 1);
+        let after = self.b.create_block();
+        self.b.append_block_param(after, I64);
+        self.unlikely(others, |e| {
+            let part = e.b.ins().iadd_imm(from, i64::from(at));
+            let own = e.call(e.i.helpers.own, &[part]);
+            e.b.ins().jump(after, &[BlockArg::Value(own)]);
+        });
+        self.b.ins().jump(after, &[BlockArg::Value(shared)]);
+        self.b.switch_to_block(after);
+        self.b.block_params(after)[0]
+    }
+
+    /// Element `i` of the array in `part`, to be changed if `change`.
+    fn item(&mut self, part: Part, i: Value, change: bool, wrong: Block) -> Part {
+        let mut array = self.shared(part, self.i.layout.array, wrong);
+        let n = (self.b.ins()).load(I64, PLAIN, array, self.i.layout.len);
+        // Below zero counts as far above.
+        let c = IntCC::UnsignedGreaterThanOrEqual;
+        let none = self.b.ins().icmp(c, i, n);
+        self.check(none, wrong);
+        if change {
+            array = self.own(part, array);
+        }
+        (self.element(array, i), 0)
+    }
+
+    /// Field `names[name]` of the struct in `part`, the `n`th that `at` goes
+    /// through.
+    fn field(
+        &mut self,
+        at: usize,
+        (n, name): (usize, usize),
+        part: Part,
+        change: bool,
+        wrong: Block,
+    ) -> Part {
+        let Some((names, place)) = field(self.i.p, self.i.f, self.i.facts, at, n, name) else {
+            // `direct` has seen to it that there is one.
+            return part;
+        };
+        let l = self.i.layout;
+        let mut shared = self.shared(part, l.structure, wrong);
+        let has = self.b.ins().load(I64, PLAIN, shared, l.names);
+        let want = self.word(names.address() as i64);
+        let other = self.b.ins().icmp(IntCC::NotEqual, has, want);
+        self.check(other, wrong);
+        if change {
+            shared = self.own(part, shared);
+        }
+        let place = place as i32 * REGISTER;
+        if names.len() > INSIDE {
+            let values = self.b.ins().load(I64, PLAIN, shared, l.outside);
+            (values, place)
+        } else {
+            (shared, l.inside + place)
+        }
+    }
+
+    /// Copies a part of a value to register `d`, as instruction `at` does.
+    fn read(&mut self, at: usize, d: Reg, (from, from_at): Part, wrong: Block) {
+        let [held, _] = self.i.facts.written(at);
+        if held.kind == Kind::Any {
+            let to = self.address(d);
+            let from = self.b.ins().iadd_imm(from, i64::from(from_at));
+            self.b.ins().call(self.i.helpers.copy, &[to, from]);
+        } else {
+            let v = self.load_checked(from, from_at, held.kind, wrong);
+            self.set(at, d, held.kind, v);
+        }
+    }
+
+    /// Replaces a part of a value with register `v`.
+    fn write(&mut self, at: usize, part: Part, v: Reg) {
+        let kind = self.i.facts.kind(at, v);
+        if kind != Kind::Any {
+            let v = self.get(at, v);
+            self.release_part(part);
+            self.store(part.0, part.1, kind, v);
+        } else if v >= self.i.f.locals {
+            self.release_part(part);
+            self.move_to(part, v);
+        } else {
+            let from = self.address(v);
+            let to = self.b.ins().iadd_imm(part.0, i64::from(part.1));
+            self.b.ins().call(self.i.helpers.copy, &[to, from]);
+        }
     }
 
     /// The address of element `i`, which exists.
@@ -504,6 +661,11 @@ impl Emit<'_, '_> {
             Op::Small { d, k } => {
                 let v = self.word(k.into());
                 self.set(at, d, Kind::Int, v);
+            }
+            Op::Const { d, k } if matches!(p.consts[k as usize], IrValue::Unit) => {
+                self.release(at, d);
+                let unit = self.word(self.i.layout.unit.into());
+                self.b.ins().istore8(PLAIN, unit, self.frame, offset(d));
             }
             Op::Const { d, k } => {
                 let (kind, bits) = constant(&p.consts[k as usize]);
@@ -641,22 +803,56 @@ impl Emit<'_, '_> {
             }
             Op::Index { d, a, i } => {
                 let wrong = self.exit(at, &[]);
-                let array = self.array(a, wrong);
                 let i = self.get(at, i);
-                let n = (self.b.ins()).load(I64, PLAIN, array, self.i.layout.len);
-                // Below zero counts as far above.
-                let c = IntCC::UnsignedGreaterThanOrEqual;
-                let none = self.b.ins().icmp(c, i, n);
-                self.check(none, wrong);
-                let from = self.element(array, i);
-                let [held, _] = facts.written(at);
-                if held.kind == Kind::Any {
-                    let to = self.address(d);
-                    self.b.ins().call(self.i.helpers.copy, &[to, from]);
-                } else {
-                    let v = self.load_checked(from, 0, held.kind, wrong);
-                    self.set(at, d, held.kind, v);
+                let item = self.item((self.frame, offset(a)), i, false, wrong);
+                self.read(at, d, item, wrong);
+            }
+            Op::Field { d, a, f } => {
+                let wrong = self.exit(at, &[]);
+                let part = (self.frame, offset(a));
+                let part = self.field(at, (0, f.into()), part, false, wrong);
+                self.read(at, d, part, wrong);
+            }
+            Op::IndexField { f, d, a, i } => {
+                let wrong = self.exit(at, &[]);
+                let i = self.get(at, i);
+                let item = self.item((self.frame, offset(a)), i, false, wrong);
+                let part = self.field(at, (0, f.into()), item, false, wrong);
+                self.read(at, d, part, wrong);
+            }
+            Op::SetIndex { a, i, v } => {
+                let wrong = self.exit(at, &[]);
+                let i = self.get(at, i);
+                let item = self.item((self.frame, offset(a)), i, true, wrong);
+                self.write(at, item, v);
+            }
+            Op::SetPlace { p, a, i, v } => {
+                // Until the last check only copies nobody can tell are made.
+                let wrong = self.exit(at, &[]);
+                let mut part = (self.frame, offset(a));
+                let (mut key, mut structs) = (i, 0);
+                for step in &f.places[usize::from(p)].steps {
+                    part = match step {
+                        Step::Index => {
+                            let i = self.get(at, key);
+                            key += 1;
+                            self.item(part, i, true, wrong)
+                        }
+                        Step::Field(name) => {
+                            let which = (structs, usize::from(*name));
+                            structs += 1;
+                            self.field(at, which, part, true, wrong)
+                        }
+                    };
                 }
+                self.write(at, part, v);
+            }
+            Op::Struct { d, a, s } => {
+                let shape = &self.i.shapes[usize::from(s)];
+                (a..a + shape.order.len() as Reg).for_each(|r| self.store_register(at, r));
+                let (to, from) = (self.address(d), self.address(a));
+                let shape = self.word(std::ptr::from_ref(shape) as i64);
+                (self.b.ins()).call(self.i.helpers.structure, &[to, from, shape]);
             }
             Op::Array { d, a, n } => {
                 (a..a + n).for_each(|r| self.store_register(at, r));
@@ -666,10 +862,17 @@ impl Emit<'_, '_> {
             }
             Op::Push { a, v } => {
                 let wrong = self.exit(at, &[]);
-                let x = self.get(at, v);
-                let (head, bits) = self.words(kind(v), x);
                 let to = self.address(a);
-                let refused = self.call(self.i.helpers.push, &[to, head, bits]);
+                let refused = if is_number(kind(v)) {
+                    let x = self.get(at, v);
+                    let (head, bits) = self.words(kind(v), x);
+                    self.call(self.i.helpers.push, &[to, head, bits])
+                } else {
+                    self.store_register(at, v);
+                    let from = self.address(v);
+                    let take = self.word((v >= f.locals).into());
+                    self.call(self.i.helpers.push_value, &[to, from, take])
+                };
                 // Not a `check`: it has been done.
                 let go = self.b.create_block();
                 self.branch(refused, wrong, go);

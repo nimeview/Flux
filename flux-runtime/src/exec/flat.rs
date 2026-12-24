@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use flux_ir::flat::{self, Bits, Cmp, FlatFn, Op, Shape, Step, Variant, Wrap};
-use flux_value::{ArithError, BitOp, Fields, FloatWidth, IntWidth, Name, NumOp, Payload};
+use flux_value::{ArithError, BitOp, FloatWidth, IntWidth, Name, NumOp, Payload};
 
 use super::native::Compiled;
 use super::place::{self, Key};
@@ -89,7 +89,8 @@ impl FlatCode {
             .zip(native)
             .enumerate()
             .map(|(i, (f, native))| match (native, f.act) {
-                _ if compiled.has(i) => Way::Compiled,
+                _ if compiled.takes(i) => Way::Compiled,
+                _ if compiled.has(i) => Way::Here,
                 (false, false) => Way::Here,
                 (true, false) => Way::Native,
                 (false, true) => Way::Act,
@@ -324,19 +325,9 @@ fn append(a: &mut RuntimeValue, b: &RuntimeValue) -> Result<(), ArithError> {
     Ok(())
 }
 
-/// The fields of `shape`, taking their values out of `values`.
-#[inline]
-fn new_fields(shape: &Shape, values: &mut [RuntimeValue]) -> Fields {
-    let mut take = |at: &u16| std::mem::replace(&mut values[usize::from(*at)], RuntimeValue::Unit);
-    match *shape.order {
-        [a, b] => Fields::two(shape.names, take(&a), take(&b)),
-        _ => Fields::new(shape.names, shape.order.iter().map(take)),
-    }
-}
-
 #[inline(never)]
 fn new_struct(shape: &Shape, values: &mut [RuntimeValue]) -> RuntimeValue {
-    RuntimeValue::user_struct(shape.type_name, new_fields(shape, values))
+    RuntimeValue::user_struct(shape.type_name, shape.fields(values))
 }
 
 /// Copies `values` into the registers from `at` on.
@@ -1212,7 +1203,7 @@ impl Executor {
                     if let Some(shape) = variant.fields {
                         let shape = &code.shapes[usize::from(shape)];
                         let values = span!(a, shape.order.len());
-                        let fields = Payload::Fields(new_fields(shape, values));
+                        let fields = Payload::Fields(shape.fields(values));
                         put!(d, new_enum(variant, fields));
                     }
                 }

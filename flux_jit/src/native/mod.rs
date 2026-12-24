@@ -22,7 +22,7 @@ use std::sync::Arc;
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
-use flux_ir::flat::FlatProgram;
+use flux_ir::flat::{FlatFn, FlatProgram, Op, Shape};
 use flux_value::layout::Layout;
 use flux_value::Value as V;
 
@@ -68,8 +68,12 @@ type Entry = unsafe extern "C" fn(*mut Context, *mut V) -> i64;
 pub struct Native {
     entries: Vec<Option<Entry>>,
     returns: Vec<Cell<u32>>,
+    /// Per function: whether it has a loop or a call.
+    long: Vec<bool>,
     /// See [`fail_every`]; 0 when off.
     pub fail_every: u64,
+    /// Compiled code has the addresses of these.
+    shapes: Box<[Shape]>,
     /// `None` once dropped.
     module: Option<JITModule>,
 }
@@ -119,6 +123,24 @@ extern "C" fn push(to: *mut V, head: u64, bits: u64) -> i64 {
     }
 }
 
+/// Like [`push`], for a value in memory, which it takes if `take` is not 0.
+extern "C" fn push_value(to: *mut V, from: *mut V, take: u64) -> i64 {
+    // SAFETY: two registers of the caller's frame, not the same one.
+    let (to, from) = unsafe { (&mut *to, &mut *from) };
+    match to {
+        V::Array(items) if (items.len() as u64) < flux_value::MAX_COLLECTION_LEN => {
+            let v = if take == 0 {
+                from.clone()
+            } else {
+                std::mem::replace(from, V::Unit)
+            };
+            Arc::make_mut(items).push(v);
+            0
+        }
+        _ => 1,
+    }
+}
+
 /// Makes `to` an array of the `n` values from `from` on, which it takes.
 extern "C" fn array(to: *mut V, from: *mut V, n: u64) {
     // SAFETY: registers of the caller's frame. `to` may be one of them, so
@@ -128,6 +150,41 @@ extern "C" fn array(to: *mut V, from: *mut V, n: u64) {
         let values = values.iter_mut().map(|v| std::mem::replace(v, V::Unit));
         let v = V::array(values.collect());
         *to = v;
+    }
+}
+
+/// Makes `to` a struct of the values from `from` on, which it takes.
+extern "C" fn structure(to: *mut V, from: *mut V, shape: *const Shape) {
+    // SAFETY: registers of the caller's frame, as many as `shape` has fields,
+    // and a shape that lives as long as the code. `to` as in `array`.
+    unsafe {
+        let shape = &*shape;
+        let values = std::slice::from_raw_parts_mut(from, shape.order.len());
+        let v = V::user_struct(shape.type_name, shape.fields(values));
+        *to = v;
+    }
+}
+
+/// Makes the array or struct in `v` its own, copying it if others hold it:
+/// its new address.
+extern "C" fn own(v: *mut V) -> *const std::ffi::c_void {
+    // SAFETY: a register of the caller's frame, or a part of what one holds
+    // that has just been made its own.
+    match unsafe { &mut *v } {
+        V::Array(items) => {
+            Arc::make_mut(items);
+        }
+        V::UserStruct(s) => {
+            Arc::make_mut(s);
+        }
+        _ => {}
+    }
+    // SAFETY: the second word of either is its pointer.
+    unsafe {
+        v.cast::<u8>()
+            .add(flux_value::layout::DATA as usize)
+            .cast::<*const std::ffi::c_void>()
+            .read()
     }
 }
 
@@ -145,7 +202,10 @@ struct Helpers<T> {
     copy: T,
     release: T,
     push: T,
+    push_value: T,
     array: T,
+    structure: T,
+    own: T,
     float_rem: T,
 }
 
@@ -159,10 +219,18 @@ impl<T: Copy> Helpers<T> {
             copy: f(self.copy),
             release: f(self.release),
             push: f(self.push),
+            push_value: f(self.push_value),
             array: f(self.array),
+            structure: f(self.structure),
+            own: f(self.own),
             float_rem: f(self.float_rem),
         }
     }
+}
+
+fn long(f: &FlatFn) -> bool {
+    let mut code = f.code.iter().enumerate();
+    code.any(|(at, op)| matches!(op, Op::Call { .. }) || op.target().is_some_and(|to| to <= at))
 }
 
 /// Compiles those of the functions `wanted` names that gain from it; `None`
@@ -209,7 +277,10 @@ pub fn compile(p: &FlatProgram, wanted: &[bool], host: &Host) -> Option<Native> 
         copy: ("copy", copy as *const u8, &[W, W], None),
         release: ("release", release as *const u8, &[W], None),
         push: ("push", push as *const u8, &[W, W, W], Some(W)),
+        push_value: ("push_value", push_value as *const u8, &[W, W, W], Some(W)),
         array: ("array", array as *const u8, &[W, W, W], None),
+        structure: ("structure", structure as *const u8, &[W, W, W], None),
+        own: ("own", own as *const u8, &[W], Some(W)),
         float_rem: ("float_rem", float_rem as *const u8, &[F64, F64], Some(F64)),
     };
     named.map(|(name, address, ..)| {
@@ -220,7 +291,9 @@ pub fn compile(p: &FlatProgram, wanted: &[bool], host: &Host) -> Option<Native> 
     let mut native = Native {
         entries: vec![None; p.fns.len()],
         returns: vec![Cell::new(0); p.fns.len()],
+        long: p.fns.iter().map(|f| f.as_ref().is_some_and(long)).collect(),
         fail_every: FAIL_EVERY.get(),
+        shapes: p.shapes.clone().into(),
         module: Some(module),
     };
     let module = native.module.as_mut()?;
@@ -269,6 +342,7 @@ pub fn compile(p: &FlatProgram, wanted: &[bool], host: &Host) -> Option<Native> 
                 helpers,
                 callees,
                 fail_every: native.fail_every,
+                shapes: &native.shapes,
             },
         );
         module.define_function(*id, &mut context).ok()?;
@@ -289,7 +363,13 @@ impl Native {
         self.entries.get(function).is_some_and(Option::is_some)
     }
 
-    /// Whether a call of `function` should come here.
+    /// Whether the VM gains from coming here for `function`: a few plain
+    /// instructions cost less than getting here and back.
+    pub fn worth_entering(&self, function: usize) -> bool {
+        self.compiled(function) && self.long[function]
+    }
+
+    /// Whether compiled code should go on calling `function`.
     #[inline]
     pub fn takes(&self, function: usize) -> bool {
         self.compiled(function) && self.returns[function].get() < RETURNS

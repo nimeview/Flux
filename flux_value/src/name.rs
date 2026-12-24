@@ -120,6 +120,11 @@ impl Names {
         Self(kept)
     }
 
+    /// What tells this list from every other: where it is kept.
+    pub fn address(self) -> usize {
+        std::ptr::from_ref(self.0) as usize
+    }
+
     /// Where `name` is. `hint` is looked at first.
     #[inline]
     pub fn position(self, name: Name, hint: usize) -> Option<usize> {

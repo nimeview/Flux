@@ -19,7 +19,7 @@ pub use compile::compile;
 pub use verify::verify;
 
 use crate::{IrValue, SourceLoc};
-use flux_value::{Name, Names};
+use flux_value::{Fields, Name, Names, Value};
 
 /// A register of the running frame.
 pub type Reg = u16;
@@ -454,6 +454,18 @@ pub struct Shape {
     pub names: Names,
     /// Per field: its value's place among those the code computes.
     pub order: Vec<u16>,
+}
+
+impl Shape {
+    /// A struct's fields, taking their values out of `values`.
+    #[inline]
+    pub fn fields(&self, values: &mut [Value]) -> Fields {
+        let mut take = |at: &u16| std::mem::replace(&mut values[usize::from(*at)], Value::Unit);
+        match *self.order {
+            [a, b] => Fields::two(self.names, take(&a), take(&b)),
+            _ => Fields::new(self.names, self.order.iter().map(take)),
+        }
+    }
 }
 
 /// One variant of an enum, as an instruction builds it.

@@ -5,8 +5,9 @@
 //! its parameter's. A wrong guess costs speed, not correctness: compiled code
 //! checks each value it takes from memory.
 
-use flux_ir::flat::{FlatFn, FlatProgram, Op, Reg};
+use flux_ir::flat::{FlatFn, FlatProgram, Op, Reg, Step};
 use flux_ir::IrValue;
+use flux_value::{Name, Names};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -28,6 +29,10 @@ struct Defs {
     kind: Vec<Option<Kind>>,
     /// Per type: that of its elements.
     element: Vec<Option<Def>>,
+    /// Per type: those of its fields, and all its fields' names if some
+    /// instruction builds it.
+    fields: Vec<Vec<(Name, Def)>>,
+    names: Vec<Option<Names>>,
     /// Union-find over what is one variable: definitions of a register that
     /// meet where paths join. A copy has the type of its source, but is
     /// another variable.
@@ -49,6 +54,8 @@ impl Defs {
         self.variable.push(n);
         self.kind.push(None);
         self.element.push(None);
+        self.fields.push(Vec::new());
+        self.names.push(None);
         n
     }
 
@@ -79,6 +86,33 @@ impl Defs {
             (None, y) => self.element[a as usize] = y,
             _ => {}
         }
+        let names = self.names[b as usize];
+        if let Some(names) = names {
+            self.built(a, names);
+        }
+        for (name, def) in std::mem::take(&mut self.fields[b as usize]) {
+            let known = self.field(a, name);
+            self.unify(known, def);
+        }
+    }
+
+    /// `def` is a struct with fields `names`, or there is a contradiction.
+    fn built(&mut self, def: Def, names: Names) {
+        self.is(def, Kind::Any);
+        let def = root(&mut self.same, def);
+        self.names[def as usize].get_or_insert(names);
+    }
+
+    /// The type of field `name` of the struct `def`.
+    fn field(&mut self, def: Def, name: Name) -> Def {
+        self.is(def, Kind::Any);
+        let def = root(&mut self.same, def) as usize;
+        if let Some((_, known)) = self.fields[def].iter().find(|(n, _)| *n == name) {
+            return *known;
+        }
+        let new = self.new_def();
+        self.fields[def].push((name, new));
+        new
     }
 
     fn element(&mut self, array: Def) -> Def {
@@ -115,6 +149,9 @@ pub(super) struct Facts {
     held: Vec<Held>,
     /// Per instruction: the values it writes, in the order of [`writes`].
     written: Vec<[Held; 2]>,
+    /// Per instruction: the names of the fields of each struct it goes
+    /// through, if known.
+    structs: Vec<Vec<Option<Names>>>,
     /// Per instruction and register, before the instruction: whether the
     /// register's memory may hold something that must be released.
     owns: Vec<bool>,
@@ -136,6 +173,10 @@ impl Facts {
     }
     pub fn written(&self, at: usize) -> [Held; 2] {
         self.written[at]
+    }
+    /// The fields of the `n`th struct that instruction `at` goes through.
+    pub fn names(&self, at: usize, n: usize) -> Option<Names> {
+        self.structs[at][n]
     }
     pub fn owns(&self, at: usize, r: Reg) -> bool {
         self.owns[at * self.regs + usize::from(r)]
@@ -206,9 +247,19 @@ struct Signatures {
 }
 
 /// What `op` says about types; `now` is what each register holds before it
-/// and `d` what it writes.
-fn learn(op: &Op, now: &[Def], d: Def, me: usize, p: &FlatProgram, s: &Signatures, t: &mut Defs) {
+/// and `d` what it writes. Returns the structs it goes through.
+fn learn(
+    op: &Op,
+    now: &[Def],
+    d: Def,
+    me: usize,
+    p: &FlatProgram,
+    s: &Signatures,
+    t: &mut Defs,
+) -> Vec<Def> {
     let g = |r: Reg| now[usize::from(r)];
+    let name = |n: usize| p.fns[me].as_ref().map(|f| f.names[n]);
+    let mut structs = Vec::new();
     match *op {
         Op::Small { .. } | Op::Len { .. } | Op::ToInt { .. } => t.is(d, Kind::Int),
         Op::Const { k, .. } => t.is(d, constant(&p.consts[k as usize]).0),
@@ -258,6 +309,45 @@ fn learn(op: &Op, now: &[Def], d: Def, me: usize, p: &FlatProgram, s: &Signature
             let e = t.element(g(a));
             t.unify(e, g(v));
         }
+        Op::Struct { a, s, .. } => {
+            let shape = &p.shapes[usize::from(s)];
+            t.built(d, shape.names);
+            for (name, at) in shape.names.iter().zip(&shape.order) {
+                let field = t.field(d, *name);
+                t.unify(field, g(a + at));
+            }
+        }
+        Op::Field { a, f, .. } => {
+            if let Some(name) = name(f.into()) {
+                structs.push(g(a));
+                let field = t.field(g(a), name);
+                t.unify(d, field);
+            }
+        }
+        Op::IndexField { a, f, .. } => {
+            if let Some(name) = name(f.into()) {
+                let item = t.element(g(a));
+                structs.push(item);
+                let field = t.field(item, name);
+                t.unify(d, field);
+            }
+        }
+        Op::SetPlace { p: place, a, v, .. } => {
+            let mut part = g(a);
+            let f = p.fns[me].as_ref();
+            for step in f.iter().flat_map(|f| &f.places[usize::from(place)].steps) {
+                match step {
+                    Step::Index => part = t.element(part),
+                    Step::Field(n) => {
+                        if let Some(name) = name(usize::from(*n)) {
+                            structs.push(part);
+                            part = t.field(part, name);
+                        }
+                    }
+                }
+            }
+            t.unify(part, g(v));
+        }
         Op::ForStart { a } => {
             let (from, to) = (t.element(g(a)), t.element(d));
             t.unify(from, to);
@@ -276,6 +366,7 @@ fn learn(op: &Op, now: &[Def], d: Def, me: usize, p: &FlatProgram, s: &Signature
         // What the rest writes is known by how it is used, if at all.
         _ => {}
     }
+    structs
 }
 
 /// How a constant is held, and its bits.
@@ -298,6 +389,7 @@ type States = Vec<Option<Vec<Def>>>;
 struct Walked {
     states: States,
     written: Vec<[Def; 2]>,
+    structs: Vec<Vec<Def>>,
 }
 
 fn walk(
@@ -316,6 +408,7 @@ fn walk(
     let mut states: States = vec![None; n];
     states[0] = Some(first);
     let mut written = vec![[nothing; 2]; n];
+    let mut structs = vec![Vec::new(); n];
     let mut seen = vec![false; n];
     let mut next = vec![0];
     while let Some(at) = next.pop() {
@@ -327,7 +420,7 @@ fn walk(
         };
         let op = &f.code[at];
         let d = t.new_def();
-        learn(op, &before, d, me, p, s, t);
+        structs[at] = learn(op, &before, d, me, p, s, t);
         // A loop's position is a number; the rest of a pair is not.
         let position = t.new_def();
         t.is(position, Kind::Int);
@@ -354,7 +447,11 @@ fn walk(
             flow(to, true, t);
         }
     }
-    Walked { states, written }
+    Walked {
+        states,
+        written,
+        structs,
+    }
 }
 
 /// Per instruction and register: whether its memory may own something.
@@ -417,14 +514,21 @@ pub(super) fn analyse(p: &FlatProgram, wanted: &[bool]) -> Vec<Option<Facts>> {
             Some((f, live, walked))
         })
         .collect();
-    let mut hold = |def: Def| Held {
+    let hold = |t: &mut Defs, def: Def| Held {
         kind: t.kind[root(&mut t.same, def) as usize].unwrap_or(Kind::Any),
         variable: root(&mut t.variable, def),
     };
     let mut facts = |(f, live, walked): (&FlatFn, Vec<bool>, Walked)| {
         let regs = usize::from(f.regs);
         let states = walked.states;
-        let written: Vec<_> = walked.written.iter().map(|w| w.map(&mut hold)).collect();
+        let written: Vec<_> = (walked.written.iter())
+            .map(|w| w.map(|def| hold(&mut t, def)))
+            .collect();
+        let structs = walked.structs.iter().map(|all| {
+            let names = |def: &Def| t.names[root(&mut t.same, *def) as usize];
+            all.iter().map(names).collect()
+        });
+        let structs = structs.collect();
         let nothing = Held {
             kind: Kind::Any,
             variable: 0,
@@ -432,7 +536,7 @@ pub(super) fn analyse(p: &FlatProgram, wanted: &[bool]) -> Vec<Option<Facts>> {
         let mut held = vec![nothing; (f.code.len() + 1) * regs];
         for (at, state) in states.iter().enumerate() {
             for (r, def) in state.iter().flatten().enumerate() {
-                held[at * regs + r] = hold(*def);
+                held[at * regs + r] = hold(&mut t, *def);
             }
         }
         let reached: Vec<bool> = states.iter().map(Option::is_some).collect();
@@ -448,6 +552,7 @@ pub(super) fn analyse(p: &FlatProgram, wanted: &[bool]) -> Vec<Option<Facts>> {
             live,
             held,
             written,
+            structs,
             reached,
             looped,
         }

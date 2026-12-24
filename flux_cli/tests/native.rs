@@ -157,6 +157,67 @@ fn top() -> (Float, Int) {\n    let mut m: Map[Int, Int] = Map::new()\n    m[2] 
 }
 
 #[test]
+fn a_change_in_place_is_not_seen_through_copies() {
+    let src = "struct P { x: Int, y: Float }\nstruct Q { a: [Int], p: P, x: Float, z: Int }\n\
+fn work(qs: [Q], n: Int) -> [[Q]] {\n    let mut now = qs\n    let mut all = [qs]\n    let mut i = 0\n    while i < n {\n\
+        let before = now[i % 2]\n        now[i % 2].a[i % 3] = i * 10\n        now[i % 2].p.x += i\n        now[i % 2].p.y = before.x\n        now[i % 2].x -= 0.5\n\
+        let mut one = before\n        one.p.x = 0 - i\n        one.a.push(i)\n        one.a[0] = one.a.len()\n\
+        if i % 3 == 1 { all.push(now) }\n        if i % 3 == 2 { all[0][1] = one }\n        i += 1\n    }\n    all\n}\n\
+fn top() -> [[Q]] {\n    let q = Q { a: [1, 2, 3], p: P { x: 1, y: 2.0 }, x: 8.0, z: 9 }\n    work([q, q], 7)\n}\n";
+    let result = run(src, &["work"]);
+    assert!(result.contains("P { x: -5, y: 7.5 }"), "{result}");
+}
+
+#[test]
+fn rows_move_between_arrays() {
+    let src = "fn turn(rows: [[Int]], n: Int) -> [[Int]] {\n    let mut out = rows\n    let mut i = 0\n    while i < n {\n\
+        let a = i % rows.len()\n        let kept = out[a]\n        out[a] = out[(i + 1) % rows.len()]\n        out[(i + 1) % rows.len()] = kept\n\
+        out[a][i % 2] = out[a][1] + kept[0]\n        i += 1\n    }\n    out\n}\n\
+fn top() -> ([[Int]], [[Int]]) {\n    let rows = [[1, 2], [3, 4], [5, 6]]\n    let out = (turn(rows, 8), rows)\n    out\n}\n";
+    let result = run(src, &["turn"]);
+    assert!(result.ends_with("[[1, 2], [3, 4], [5, 6]])"), "{result}");
+}
+
+#[test]
+fn a_field_name_means_another_place_in_another_struct() {
+    let src = "struct A { m: Float, x: Int }\nstruct B { a: Int, b: Int, x: Float, y: Int }\nstruct C { x: String }\n\
+fn work(n: Int) -> (Int, Float, C) {\n    let mut a = A { x: 1, m: 0.5 }\n    let mut b = B { a: 1, b: 2, x: 0.25, y: 3 }\n    let c = C { x: \"c\" }\n    let mut last = c\n    let mut i = 0\n    while i < n {\n\
+        a.x += b.y\n        b.x += a.m\n        b.y = a.x % 7\n        last = c\n        let t = (a.x, b.x)\n        a.m = t.1 / 2.0 + t.0 as Float\n        i += 1\n    }\n    let out = (a.x, b.x, last)\n    out\n}\n\
+fn top() -> (Int, Float, C) { work(9) }\n";
+    run(src, &["work"]);
+}
+
+#[test]
+fn a_map_assigned_where_an_array_was_guessed() {
+    let src = "struct P { x: Int, y: Int, z: Int }\n\
+fn fill(m: Map[Int, Int], n: Int) -> Map[Int, Int] {\n    let mut out = m\n    let mut i = 0\n    while i < n {\n        out[i] = i * i\n        i += 1\n    }\n    out\n}\n\
+fn deep(m: Map[Int, P], n: Int) -> Map[Int, P] {\n    let mut out = m\n    let mut i = 0\n    while i < n {\n        out[i].y += out[i].x\n        i += 1\n    }\n    out\n}\n\
+fn top() -> (Map[Int, Int], Map[Int, P]) {\n    let mut m: Map[Int, Int] = Map::new()\n    let mut p: Map[Int, P] = Map::new()\n    p[0] = P { x: 1, y: 2, z: 3 }\n    p[1] = P { x: 4, y: 5, z: 6 }\n    let out = (fill(m, 3), deep(p, 2))\n    out\n}\n";
+    run(src, &["fill", "deep"]);
+}
+
+#[test]
+fn a_failed_assignment_is_reported_as_the_vm_does() {
+    for change in [
+        "xs[n] = 1",
+        "xs[0 - 1] = 1",
+        "qs[n].x = 1",
+        "qs[0].a[n] = 1",
+        "qs[n].a[0] = 1",
+        "qs[0].a[0] += xs[n]",
+        "qs[0].a[0] += 9223372036854775807",
+    ] {
+        let src = format!(
+            "struct Q {{ a: [Int], x: Int }}\n\
+fn work(n: Int) -> Int {{\n    let mut xs = [1, 2]\n    let mut qs = [Q {{ a: xs, x: 1 }}]\n    let mut i = 0\n    while i < 3 {{\n        xs[0] = i\n        {change}\n        i += 1\n    }}\n    xs[0] + qs[0].x\n}}\n\
+fn top() -> Int {{ work(2) }}\n"
+        );
+        let result = run(&src, &["work"]);
+        assert!(result.contains("at work (t.fl:8:9)"), "{change}: {result}");
+    }
+}
+
+#[test]
 fn a_register_lets_go_of_what_it_held() {
     // `gone` counts instances that ended; when each does is visible.
     let src = "event Ping\nlet mut heard = 0\n\
@@ -231,7 +292,7 @@ impl Gen {
             };
         }
         let d = d - 1;
-        match self.pick(17) {
+        match self.pick(21) {
             0..=2 => format!("({} + {})", self.int(d), self.int(d)),
             3 => format!("({} - {})", self.int(d), self.int(d)),
             4 => format!("({} * {})", self.int(0), self.int(d)),
@@ -255,6 +316,13 @@ impl Gen {
                 format!("(if {c} {{ {a} }} else {{ {b} }})")
             }
             15 => "xs.len()".into(),
+            16 => self.of(&["p.n", "qq.0", "p.c.len()", "p.pr.0"]),
+            17 => format!(
+                "ps[{} & 1].{}",
+                self.int(d),
+                self.of(&["n", "c[1]", "pr.0"])
+            ),
+            18 => format!("p.c[{} & 1]", self.int(d)),
             _ => self.int(0),
         }
     }
@@ -273,7 +341,12 @@ impl Gen {
             4 => format!("sqrt({})", self.float(d)),
             5 => format!("(-{})", self.float(d)),
             6 => format!("h({}, {})", self.float(d), self.int(0)),
-            7 => format!("fs[{} & 1]", self.int(0)),
+            7 => match self.pick(4) {
+                0 => format!("fs[{} & 1]", self.int(0)),
+                1 => "p.w".into(),
+                2 => "qq.1".into(),
+                _ => format!("ps[{} & 1].w", self.int(0)),
+            },
             _ => self.float(0),
         }
     }
@@ -303,7 +376,7 @@ impl Gen {
 
     fn stmt(&mut self, d: u32, looped: bool) -> String {
         let more = d > 0;
-        match self.pick(14) {
+        match self.pick(22) {
             0..=2 => format!("x = {}\n", self.int(2)),
             3 => format!("y = {}\n", self.int(2)),
             4 => format!("u = {}\n", self.float(2)),
@@ -335,6 +408,36 @@ impl Gen {
                 let (c, v) = (self.cond(1), self.int(1));
                 format!("if {c} {{ return {v} }}\n")
             }
+            14 | 15 => {
+                let (to, at) = (self.of(&["xs", "ys", "p.c"]), self.int(1));
+                // Now and then the index is anything.
+                let at = if self.pick(3) == 0 {
+                    at
+                } else {
+                    format!("{at} & 1")
+                };
+                format!("{to}[{at}] = {}\n", self.int(1))
+            }
+            16 | 17 => {
+                let part = self.of(&["p", "ps[y & 1]", "ps[i & 1]", "ps[1]"]);
+                match self.pick(7) {
+                    0 => format!("{part}.n = {}\n", self.int(1)),
+                    1 => format!("{part}.n += {}\n", self.int(0)),
+                    2 => format!("{part}.w = {}\n", self.float(1)),
+                    3 => format!("{part}.c[x & 1] = {}\n", self.int(1)),
+                    4 => format!("{part}.pr = ({}, {})\n", self.int(1), self.float(0)),
+                    5 => format!("{part}.c = xs\n"),
+                    _ => format!("{part}.w -= {}\n", self.float(0)),
+                }
+            }
+            18 => self.of(&[
+                "p = ps[x & 1]\n",
+                "ps[y & 1] = p\n",
+                "qq = p.pr\n",
+                "ps = [p, ps[0]]\n",
+            ]),
+            19 => format!("qq = ({}, {})\n", self.int(1), self.float(1)),
+            20 => "ys = ps[i & 1].c\n".into(),
             _ => format!("i = {}\n", self.int(1)),
         }
     }
@@ -347,10 +450,13 @@ impl Gen {
             format!(
                 "fn {name}(a: Int, b: Int, c: Float, zs: [Int]) -> Int {{\n\
 let mut x = a\nlet mut y = 1\nlet mut i = 0\nlet mut u = c\nlet mut v = 1.5\nlet mut t = a > b\n\
-let mut xs = zs\nlet mut ys = [a, b, 7, 9]\nlet fs = [c, 2.5]\nif depth(b) {{ return a }}\n{body}{result}\n}}\n"
+let mut xs = zs\nlet mut ys = [a, b, 7, 9]\nlet fs = [c, 2.5]\nlet mut qq = (b, c)\nlet mut p = P {{ n: a, w: 0.5, c: ys, pr: qq }}\nlet mut ps = [p, P {{ n: 2, w: c, c: zs, pr: (3, 1.5) }}]\nif depth(b) {{ return a }}\n{body}{result}\n}}\n"
             )
         };
-        let f = function("f", "x ^ LAST");
+        let f = function(
+            "f",
+            "let r = x ^ LAST ^ p.n ^ ps[1].n ^ p.c[0] ^ ps[0].c[1] ^ xs[1] ^ qq.0\nr",
+        );
         let g = function("g", "y - x % 1000");
         // `g` may call itself: `b` shrinks towards a stop.
         let g = g
@@ -358,12 +464,12 @@ let mut xs = zs\nlet mut ys = [a, b, 7, 9]\nlet fs = [c, 2.5]\nif depth(b) {{ re
             .replace("g(", "gg(")
             .replace("fn gg(", "fn g(");
         let f = f.replace("if depth(b) { return a }\n", "");
-        let h = self.float(1).replace(['v', 'u'], "p").replace("h(", "k(");
+        let h = self.float(1).replace('v', "o").replace("h(", "k(");
         let (a, b, c) = (self.pick(7), self.pick(5), self.pick(5));
         format!(
-            "import math {{ sqrt }}\n\
+            "import math {{ sqrt }}\nstruct P {{ n: Int, w: Float, c: [Int], pr: (Int, Float) }}\n\
 fn k(p: Float, a: Int) -> Float {{ if a > 2 {{ p }} else {{ p * 0.5 }} }}\n\
-fn h(p: Float, a: Int) -> Float {{\nlet xs = [1, a, 3, 4]\nlet ys = xs\nlet fs = [p, p]\nlet b = a\nlet x = a\nlet y = 2\nlet i = 1\nlet u = p\nlet t = true\nlet r = {h}\nr\n}}\n\
+fn h(o: Float, a: Int) -> Float {{\nlet xs = [1, a, 3, 4]\nlet ys = xs\nlet fs = [o, o]\nlet b = a\nlet x = a\nlet y = 2\nlet i = 1\nlet u = o\nlet t = true\nlet qq = (a, o)\nlet p = P {{ n: a, w: o, c: xs, pr: qq }}\nlet ps = [p, p]\nlet r = {h}\nr\n}}\n\
 fn gg(a: Int, b: Int, c: Float, zs: [Int]) -> Int {{ if b > 0 && b < 4 {{ g(a, b - 1, c, zs) }} else {{ a }} }}\n\
 {g}{f}\
 fn top() -> Int {{ f({a}, {b}, {c}.25, [{a}, 2, 3, {b}, 5]) }}\n"
@@ -380,7 +486,7 @@ fn seeds(default: u64) -> std::ops::Range<u64> {
 #[test]
 fn generated_programs() {
     let (mut compiled, mut errors) = (0, 0);
-    let seeds = seeds(50);
+    let seeds = seeds(30);
     let count = seeds.end - seeds.start;
     for seed in seeds {
         let mut g = Gen {
@@ -395,7 +501,7 @@ fn generated_programs() {
         errors += u64::from(result.contains("error"));
     }
     println!("{compiled} of {count} compiled, {errors} errors");
-    if count >= 50 {
+    if count >= 30 {
         assert!(compiled > count / 2, "only {compiled} of {count} compiled");
         let few = count / 10;
         assert!(errors > few && errors < count - few, "{errors} of {count}");

@@ -15,11 +15,14 @@ pub(super) struct Compiled {
 }
 
 impl Compiled {
-    /// Whether a call of `function` runs compiled code.
+    /// Whether the VM calls `function` as compiled code.
     #[inline]
     pub(super) fn takes(&self, function: usize) -> bool {
         #[cfg(feature = "jit")]
-        return self.native.as_ref().is_some_and(|n| n.takes(function));
+        return self
+            .native
+            .as_ref()
+            .is_some_and(|n| n.worth_entering(function) && n.takes(function));
         #[cfg(not(feature = "jit"))]
         {
             let _ = function;
@@ -81,6 +84,11 @@ mod with_jit {
                 countdown: native.as_ref().map_or(0, |n| n.fail_every),
                 native,
             }
+        }
+
+        /// Whether compiled code goes on calling `function`.
+        fn keeps(&self, function: usize) -> bool {
+            self.native.as_ref().is_some_and(|n| n.takes(function))
         }
 
         pub(in crate::exec) fn has(&self, function: usize) -> bool {
@@ -241,7 +249,7 @@ mod with_jit {
         match value {
             Some(value) => {
                 frame[0] = value;
-                if this.compiled.takes(f) {
+                if this.compiled.keeps(f) {
                     DONE
                 } else {
                     DONE_ON_VM
