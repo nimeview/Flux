@@ -92,7 +92,7 @@ pub fn order(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-fn items(v: Option<&Value>) -> Option<&std::sync::Arc<Vec<Value>>> {
+fn items(v: Option<&Value>) -> Option<&std::rc::Rc<Vec<Value>>> {
     match v? {
         Value::Array(items) => Some(items),
         _ => None,
@@ -175,7 +175,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
             if !(0 <= a && a <= b && (b as u64) <= bytes.len() as u64) {
                 return Some(Err(ArithError::IndexOutOfBounds));
             }
-            ok(Value::Bytes(std::sync::Arc::new(
+            ok(Value::Bytes(std::rc::Rc::new(
                 bytes[a as usize..b as usize].to_vec(),
             )))
         }
@@ -191,7 +191,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
             _ => None,
         },
         "\0to_bytes" => match args.first()? {
-            Value::String(s) => ok(Value::Bytes(std::sync::Arc::new(s.as_bytes().to_vec()))),
+            Value::String(s) => ok(Value::Bytes(std::rc::Rc::new(s.as_bytes().to_vec()))),
             _ => None,
         },
         "\0contains" => {

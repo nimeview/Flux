@@ -5,6 +5,7 @@ mod limits;
 mod map;
 mod name;
 mod ops;
+mod sent;
 mod text;
 mod width;
 
@@ -19,6 +20,7 @@ pub use limits::{concat_strings, int_range, MAX_CALL_DEPTH, MAX_COLLECTION_LEN, 
 pub use map::Map;
 pub use name::{Name, Names};
 pub use ops::{float_from_f64, float_to_f64, int_from_i64, int_to_i64};
+pub use sent::SentValues;
 pub use text::Text;
 pub use width::{FloatWidth, IntWidth, OverflowError};
 
@@ -44,14 +46,14 @@ pub enum Value {
     // Up to here a value owns nothing, which is then one comparison.
     String(Text),
     /// Shared and copied on write: reading or passing an array is O(1);
-    /// mutation (`Arc::make_mut`) copies only if another value still holds it.
-    Array(std::sync::Arc<Vec<Value>>),
+    /// mutation (`Rc::make_mut`) copies only if another value still holds it.
+    Array(std::rc::Rc<Vec<Value>>),
     /// Structs and enums are behind a pointer so that `Value` stays 16
     /// bytes: a register, an operand, or an array element is one short copy. They are immutable once built, so copies share them, like arrays.
-    UserStruct(std::sync::Arc<StructValue>),
-    UserEnum(std::sync::Arc<EnumValue>),
+    UserStruct(std::rc::Rc<StructValue>),
+    UserEnum(std::rc::Rc<EnumValue>),
     /// A closure with captures; one without is its function's name, a `String`.
-    Closure(std::sync::Arc<ClosureValue>),
+    Closure(std::rc::Rc<ClosureValue>),
     Option(Option<Box<Value>>),
     /// The two of `Result[T, E]`. (One variant holding a Rust `Result` would
     /// not fit in 16 bytes.)
@@ -59,14 +61,15 @@ pub enum Value {
     Err(Box<Value>),
     /// `Map[K, V]`, gone over in key order. Shared and copied on write, like
     /// arrays.
-    Map(std::sync::Arc<Map>),
+    Map(std::rc::Rc<Map>),
     /// Raw bytes (`read_bytes`, `bytes([…])`): one byte each, shared and
     /// copied on write like arrays.
-    Bytes(std::sync::Arc<Vec<u8>>),
+    Bytes(std::rc::Rc<Vec<u8>>),
     /// An instance of a `live fn` component: a handle. Copies are the same
     /// instance; when the last one goes, the executor that made it drops
-    /// the instance's state and subscriptions (see [`InstanceRef`]).
-    Instance(std::sync::Arc<InstanceRef>),
+    /// the instance's state and subscriptions (see [`InstanceRef`]). The
+    /// inner count is for copies sent to other threads.
+    Instance(std::rc::Rc<std::sync::Arc<InstanceRef>>),
 }
 
 impl Clone for Value {
@@ -228,7 +231,7 @@ impl From<Option<Value>> for Payload {
         match payload {
             None => Self::None,
             Some(Value::UserStruct(mut s)) if &*s.type_name == display::VARIANT_FIELDS_TYPE => {
-                Self::Fields(std::mem::take(&mut std::sync::Arc::make_mut(&mut s).fields))
+                Self::Fields(std::mem::take(&mut std::rc::Rc::make_mut(&mut s).fields))
             }
             Some(value) => Self::One(value),
         }
@@ -460,7 +463,7 @@ impl Drop for EnumValue {
 
 impl Value {
     pub fn user_struct(type_name: impl Into<Name>, fields: impl Into<Fields>) -> Self {
-        Self::UserStruct(std::sync::Arc::new(StructValue {
+        Self::UserStruct(std::rc::Rc::new(StructValue {
             type_name: type_name.into(),
             fields: fields.into(),
         }))
@@ -482,7 +485,7 @@ impl Value {
             return None;
         };
         items.get(at)?;
-        Some(match std::sync::Arc::get_mut(items) {
+        Some(match std::rc::Rc::get_mut(items) {
             Some(items) => std::mem::replace(&mut items[at], Self::Unit),
             None => items[at].clone(),
         })
@@ -493,7 +496,7 @@ impl Value {
         variant: impl Into<Name>,
         payload: impl Into<Payload>,
     ) -> Self {
-        Self::UserEnum(std::sync::Arc::new(EnumValue {
+        Self::UserEnum(std::rc::Rc::new(EnumValue {
             type_name: type_name.into(),
             variant: variant.into(),
             payload: payload.into(),
@@ -505,7 +508,7 @@ impl Value {
     }
 
     pub fn array(items: Vec<Value>) -> Self {
-        Self::Array(std::sync::Arc::new(items))
+        Self::Array(std::rc::Rc::new(items))
     }
 
     pub fn int_i64(n: i64) -> Self {

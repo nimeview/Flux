@@ -14,6 +14,7 @@
 
 use flux_value::{Fields, Payload};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use flux_ir::NodeKind as IrNodeKind;
@@ -50,7 +51,7 @@ pub(super) struct LiveState {
     pub(super) members: Vec<Option<MemberAt>>,
     /// The members' entries of `program.nodes`, by internal name.
     pub(super) member_names: rustc_hash::FxHashMap<String, usize>,
-    pub(super) templates: Vec<Arc<flux_ir::CompiledTemplate>>,
+    pub(super) templates: Vec<Rc<flux_ir::CompiledTemplate>>,
     /// The templates' events (internal names), with their handlers.
     pub(super) member_events: rustc_hash::FxHashMap<String, Vec<usize>>,
     /// The templates' handlers of global events, by template.
@@ -67,7 +68,7 @@ impl LiveState {
         let mut state = LiveState {
             next_id: 1,
             members: vec![None; program.nodes.len()],
-            templates: program.templates.iter().cloned().map(Arc::new).collect(),
+            templates: program.templates.iter().cloned().map(Rc::new).collect(),
             ..Default::default()
         };
         for (t, template) in program.templates.iter().enumerate() {
@@ -188,7 +189,7 @@ impl Executor {
     #[inline(never)]
     pub(super) fn call_member_fn(
         &mut self,
-        func: &Arc<super::Function>,
+        func: &Rc<super::Function>,
         args: &[RuntimeValue],
     ) -> RuntimeValue {
         let Some(RuntimeValue::Instance(instance)) = args.first() else {
@@ -288,12 +289,12 @@ impl Executor {
     pub(super) fn construct(&mut self, template: usize, args: Vec<RuntimeValue>) -> RuntimeValue {
         let id = self.live.next_id;
         self.live.next_id += 1;
-        let tmpl = Arc::clone(&self.live.templates[template]);
-        let handle = RuntimeValue::Instance(Arc::new(InstanceRef {
+        let tmpl = Rc::clone(&self.live.templates[template]);
+        let handle = RuntimeValue::Instance(Rc::new(Arc::new(InstanceRef {
             id,
             type_name: tmpl.name.clone(),
             mailbox: Arc::clone(&self.live.mailbox),
-        }));
+        })));
         let opened = self.begin_batch();
 
         // A node per member: sources start with their literal value (a
@@ -581,7 +582,7 @@ fn replace_handles(value: &RuntimeValue) -> RuntimeValue {
                 Payload::Fields(f) => Payload::Fields(replace_in_fields(f)),
             },
         ),
-        RuntimeValue::Closure(c) => RuntimeValue::Closure(Arc::new(flux_value::ClosureValue {
+        RuntimeValue::Closure(c) => RuntimeValue::Closure(Rc::new(flux_value::ClosureValue {
             function: c.function,
             captured: c.captured.iter().map(replace_handles).collect(),
         })),
@@ -591,7 +592,7 @@ fn replace_handles(value: &RuntimeValue) -> RuntimeValue {
         RuntimeValue::Map(entries) => {
             let mut entries = (**entries).clone();
             entries.values_mut().for_each(|v| *v = replace_handles(v));
-            RuntimeValue::Map(Arc::new(entries))
+            RuntimeValue::Map(Rc::new(entries))
         }
         other => other.clone(),
     })

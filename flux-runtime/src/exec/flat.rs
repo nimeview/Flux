@@ -9,7 +9,7 @@
 //! sound because [`FlatCode::new`] keeps only functions `flux_ir::flat::verify`
 //! accepts, and a frame is entered only once the stack holds all its registers.
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use flux_ir::flat::{self, Cmp, FlatFn, Op, Shape, Step, Variant};
 use flux_value::{ArithError, FloatWidth, IntWidth, Name, NumOp, Payload};
@@ -37,7 +37,7 @@ pub(super) struct FlatCode {
     /// Per variant: its value without a payload, made once.
     units: Vec<RuntimeValue>,
     /// Every function, for calls that take another way than [`Way::Here`].
-    functions: Vec<Arc<Function>>,
+    functions: Vec<Rc<Function>>,
     /// Per function: how a call must treat it.
     ways: Vec<Way>,
     /// Per code: it has something to count in [`COUNTING`] mode, a loop or a
@@ -65,7 +65,7 @@ pub(super) const COUNTING: u8 = 1;
 impl FlatCode {
     pub(super) fn new(
         program: &flux_ir::CompiledProgram,
-        functions: Vec<Arc<Function>>,
+        functions: Vec<Rc<Function>>,
         jit: bool,
     ) -> Result<(Self, Compiled), ExecutorError> {
         // It recurses over expressions, which can nest deeply.
@@ -180,7 +180,7 @@ impl FlatCode {
         &self.units[e]
     }
 
-    pub(super) fn called(&self, f: usize) -> &Arc<Function> {
+    pub(super) fn called(&self, f: usize) -> &Rc<Function> {
         &self.functions[f]
     }
 
@@ -389,7 +389,7 @@ fn load(regs: &mut [RuntimeValue], at: usize, values: &[RuntimeValue]) {
 pub(super) fn extend(items: &mut RuntimeValue, values: &mut [RuntimeValue]) {
     if let RuntimeValue::Array(items) = items {
         let values = values.iter_mut();
-        Arc::make_mut(items).extend(values.map(|v| std::mem::replace(v, RuntimeValue::Unit)));
+        Rc::make_mut(items).extend(values.map(|v| std::mem::replace(v, RuntimeValue::Unit)));
     }
 }
 
@@ -399,7 +399,7 @@ pub(super) fn new_closure(function: Name, captured: &mut [RuntimeValue]) -> Runt
         .iter_mut()
         .map(|v| std::mem::replace(v, RuntimeValue::Unit))
         .collect();
-    RuntimeValue::Closure(Arc::new(flux_value::ClosureValue { function, captured }))
+    RuntimeValue::Closure(Rc::new(flux_value::ClosureValue { function, captured }))
 }
 
 #[inline(never)]
@@ -445,7 +445,7 @@ pub(super) fn find_place<'a>(
                 let Some(at) = names.position(f.names[n], usize::from(f.hints[n])) else {
                     return Ok(None);
                 };
-                Arc::make_mut(s)
+                Rc::make_mut(s)
                     .fields
                     .at_mut(at)
                     .ok_or(ArithError::Internal)?
@@ -463,7 +463,7 @@ pub(super) fn find_place<'a>(
                     .and_then(|at| usize::try_from(at).ok())
                     .filter(|&at| at < items.len())
                     .ok_or(ArithError::IndexOutOfBounds)?;
-                &mut Arc::make_mut(items)[at]
+                &mut Rc::make_mut(items)[at]
             }
             _ => return Ok(None),
         };
@@ -665,7 +665,7 @@ impl Executor {
     /// Adds function `function`, which runs or called at instruction
     /// `next - 1`, to the trace of the current error.
     pub(super) fn name_frame(&mut self, function: usize, next: usize) {
-        let code = Arc::clone(&self.flat);
+        let code = Rc::clone(&self.flat);
         let Some(f) = &code.fns[function] else {
             return;
         };
@@ -706,7 +706,7 @@ impl Executor {
         args: &[RuntimeValue],
         more: &[RuntimeValue],
     ) -> RuntimeValue {
-        let code = Arc::clone(&self.flat);
+        let code = Rc::clone(&self.flat);
         let code = &*code;
         let FlatStack { regs, frames } = stack;
         let Some(mut f) = code.fns[index].as_ref() else {
@@ -1148,7 +1148,7 @@ impl Executor {
                             let Some(at) = at else {
                                 fail!(ArithError::IndexOutOfBounds)
                             };
-                            store!(&mut Arc::make_mut(items)[at], v);
+                            store!(&mut Rc::make_mut(items)[at], v);
                         }
                         (root, i) => {
                             let v = value!(v);
@@ -1164,7 +1164,7 @@ impl Executor {
                         if items.len() as u64 >= flux_value::MAX_COLLECTION_LEN {
                             fail!(ArithError::AllocationLimit)
                         }
-                        let items = Arc::make_mut(items);
+                        let items = Rc::make_mut(items);
                         match at!(v) {
                             int64!(n) => items.push(int(n as i64)),
                             float64!(n) => items.push(float(f64::from_bits(n))),

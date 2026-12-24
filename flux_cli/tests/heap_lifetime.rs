@@ -1,7 +1,7 @@
 //! Values under repeated compiled work: what is no longer reachable must be
 //! released, and executors must not disturb each other.
 
-use std::sync::Arc;
+use std::rc::Rc;
 use std::thread;
 
 use flux_cli::pipeline::{compile_with_mode, source_from};
@@ -52,7 +52,7 @@ fn expected_total(n: i64) -> RuntimeValue {
 /// How many values hold the array `kept` is.
 fn holders(executor: &Executor) -> usize {
     match executor.get_value("kept") {
-        Some(RuntimeValue::Array(items)) => Arc::strong_count(&items) - 1,
+        Some(RuntimeValue::Array(items)) => Rc::strong_count(&items) - 1,
         other => panic!("{other:?}"),
     }
 }

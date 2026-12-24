@@ -21,8 +21,8 @@ impl Executor {
     pub(super) fn let_go(&mut self, id: crate::graph::NodeId, arg: Option<&RuntimeValue>) {
         let held = &mut self.graph.nodes[id.0 as usize].value;
         let same = match (&*held, arg) {
-            (RuntimeValue::Array(a), Some(RuntimeValue::Array(b))) => std::sync::Arc::ptr_eq(a, b),
-            (RuntimeValue::Map(a), Some(RuntimeValue::Map(b))) => std::sync::Arc::ptr_eq(a, b),
+            (RuntimeValue::Array(a), Some(RuntimeValue::Array(b))) => std::rc::Rc::ptr_eq(a, b),
+            (RuntimeValue::Map(a), Some(RuntimeValue::Map(b))) => std::rc::Rc::ptr_eq(a, b),
             _ => false,
         };
         if same {
@@ -110,7 +110,7 @@ impl Executor {
         // below compare the name with dozens of others. No user function
         // shares a library function's name (lowering renames it).
         if let Some(func) = self.functions.get(name) {
-            let func = std::sync::Arc::clone(func);
+            let func = std::rc::Rc::clone(func);
             return self.call_user(name, &func, args);
         }
         // Higher-order builtins are handled here so they can invoke user functions/closures.
@@ -131,7 +131,7 @@ impl Executor {
         // A user function: no user function shares a library function's
         // name (lowering renames it).
         if let Some(func) = self.functions.get(name) {
-            let func = std::sync::Arc::clone(func);
+            let func = std::rc::Rc::clone(func);
             return self.call_user(name, &func, args);
         }
         debug_assert_vm(
@@ -281,7 +281,7 @@ impl Executor {
     pub(super) fn call_user(
         &mut self,
         name: &str,
-        func: &std::sync::Arc<Function>,
+        func: &std::rc::Rc<Function>,
         args: &[RuntimeValue],
     ) -> RuntimeValue {
         // Deep recursion is a language error, not a native stack overflow.

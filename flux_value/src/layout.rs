@@ -2,12 +2,12 @@
 //! that is compiled while a program runs.
 //!
 //! [`Value`] itself is `repr(u8)`: a byte for the variant, then its fields as
-//! C would lay them out. Rust does not promise the insides of `Arc` and
+//! C would lay them out. Rust does not promise the insides of `Rc` and
 //! `Vec`, so those offsets are found by looking at real ones.
 
 use crate::{EnumValue, Fields, FloatWidth, IntWidth, Name, Names, Payload, StructValue, Value};
 use std::mem::offset_of;
-use std::sync::Arc;
+use std::rc::Rc;
 
 /// Where the bits of a number and the pointer of anything shared are.
 pub const DATA: i32 = 8;
@@ -79,8 +79,8 @@ impl Layout {
         let mut items = Vec::with_capacity(9);
         items.extend([Value::Unit, Value::Unit, Value::Unit]);
         let first = items.as_ptr() as usize;
-        let items = Arc::new(items);
-        let array = Value::Array(Arc::clone(&items));
+        let items = Rc::new(items);
+        let array = Value::Array(Rc::clone(&items));
         let [boolean] = head(&Value::Bool(true));
         let [unit] = head(&Value::Unit);
         let [array_tag] = head(&array);
@@ -92,7 +92,7 @@ impl Layout {
                 .cast::<usize>()
                 .read()
         };
-        let vec = Arc::as_ptr(&items) as usize;
+        let vec = Rc::as_ptr(&items) as usize;
         let start = i32::try_from(vec.checked_sub(shared)?).ok()?;
         // SAFETY: two words that come before what is shared.
         let holders = unsafe { (shared as *const [usize; 2]).read() };
@@ -169,13 +169,13 @@ impl Structure {
         let make = |names: &[&str]| {
             let names: Vec<Name> = names.iter().map(|n| Name::from(*n)).collect();
             let values = names.iter().map(|_| Value::Unit);
-            Arc::new(StructValue {
+            Rc::new(StructValue {
                 type_name: names[0],
                 fields: Fields::new(Names::new(&names), values),
             })
         };
         let (two, three) = (make(&["a", "b"]), make(&["a", "b", "c"]));
-        let shared = Value::UserStruct(Arc::clone(&two));
+        let shared = Value::UserStruct(Rc::clone(&two));
         let [tag] = head(&shared);
         // SAFETY: a struct's bytes from `DATA` on are its pointer.
         let pointer = unsafe {
@@ -185,7 +185,7 @@ impl Structure {
                 .cast::<usize>()
                 .read()
         };
-        let start = (Arc::as_ptr(&two) as usize).checked_sub(pointer)?;
+        let start = (Rc::as_ptr(&two) as usize).checked_sub(pointer)?;
         let fields = start + offset_of!(StructValue, fields);
         let values = fields + offset_of!(Fields, values);
         let size = std::mem::size_of::<smallvec::SmallVec<[Value; INSIDE]>>();
@@ -195,7 +195,7 @@ impl Structure {
             return None;
         }
         // Where a word of `three` is the address of its values.
-        let from = Arc::as_ptr(&three) as usize - start;
+        let from = Rc::as_ptr(&three) as usize - start;
         let outside = (values..values + size).step_by(8).find(|at| {
             // SAFETY: inside the living struct, and aligned. A word that is
             // not in use may be anything, which a volatile read allows for.
@@ -259,8 +259,8 @@ mod tests {
             // Also as a copy, and after a change.
             for change in [false, true] {
                 if let (true, Value::UserStruct(s)) = (change, &mut v) {
-                    let shared = Arc::clone(s);
-                    *Arc::make_mut(s).fields.at_mut(0).unwrap() = Value::int_i64(5);
+                    let shared = Rc::clone(s);
+                    *Rc::make_mut(s).fields.at_mut(0).unwrap() = Value::int_i64(5);
                     drop(shared);
                 }
                 assert_eq!(head(&v), [l.structure]);

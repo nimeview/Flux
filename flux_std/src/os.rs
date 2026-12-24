@@ -39,7 +39,7 @@ pub fn read_stdin() -> Value {
 /// A whole file as bytes.
 pub fn read_bytes(path: &str) -> Value {
     match std::fs::read(path) {
-        Ok(bytes) => ok(Value::Bytes(std::sync::Arc::new(bytes))),
+        Ok(bytes) => ok(Value::Bytes(std::rc::Rc::new(bytes))),
         Err(e) => err(format!("{path}: {e}")),
     }
 }

@@ -13,13 +13,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use flux_value::SentValues;
+
 use super::Executor;
 use crate::error::RuntimeError;
 use crate::graph::RuntimeValue;
 
 /// A function the host gives a program for its `extern fn`: it receives
 /// the arguments and returns a value of the declared type, or a message.
-pub type HostFn = Box<dyn FnMut(&[RuntimeValue]) -> Result<RuntimeValue, String> + Send>;
+pub type HostFn = Box<dyn FnMut(&[RuntimeValue]) -> Result<RuntimeValue, String>>;
 
 /// What a host gives a program: its functions for `extern fn`s, by the
 /// name the program declares.
@@ -37,7 +39,7 @@ impl Host {
     pub fn function(
         mut self,
         name: &str,
-        f: impl FnMut(&[RuntimeValue]) -> Result<RuntimeValue, String> + Send + 'static,
+        f: impl FnMut(&[RuntimeValue]) -> Result<RuntimeValue, String> + 'static,
     ) -> Self {
         self.functions.insert(name.to_string(), Box::new(f));
         self
@@ -56,7 +58,7 @@ struct Timer {
 
 #[derive(Default)]
 struct Inbox {
-    events: Mutex<VecDeque<(String, Vec<RuntimeValue>)>>,
+    events: Mutex<VecDeque<(String, SentValues)>>,
     arrived: Condvar,
 }
 
@@ -68,7 +70,9 @@ pub struct EventSender {
 
 impl EventSender {
     /// Queues `event` with its values; the event loop sends it as one batch.
+    /// The program gets copies of the values, made here.
     pub fn send(&self, event: &str, values: Vec<RuntimeValue>) {
+        let values = SentValues::new(&values);
         let mut queue = self.inbox.events.lock().unwrap_or_else(|e| e.into_inner());
         queue.push_back((event.to_string(), values));
         self.inbox.arrived.notify_one();
@@ -236,7 +240,7 @@ impl Executor {
                 if self.timers.stopped || self.trap.is_some() {
                     break;
                 }
-                self.emit_values(&event, values);
+                self.emit_values(&event, values.into_values());
             }
             if self.trap.is_some() {
                 continue;

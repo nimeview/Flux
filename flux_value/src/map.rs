@@ -1,8 +1,8 @@
 //! What a `Map` value holds: found by hash, gone over in key order.
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::hash::Hasher;
-use std::sync::OnceLock;
 
 use hashbrown::HashTable;
 
@@ -26,7 +26,7 @@ pub struct Map {
     order: Vec<u32>,
     sorted: usize,
     /// All of `order` in key order, made when asked for.
-    by_key: OnceLock<Vec<u32>>,
+    by_key: OnceCell<Vec<u32>>,
 }
 
 /// The hash of a key, or `None` for a value that cannot be one. The seed

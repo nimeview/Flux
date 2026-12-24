@@ -86,6 +86,35 @@ fn events_sent_from_another_thread_run_in_order() {
     assert!(compiled.executor.stopped());
 }
 
+/// The values of an event are copied for the program's thread; the sender may
+/// go on using its own meanwhile.
+#[test]
+fn an_event_from_another_thread_brings_values_with_parts() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&log);
+    let host = Host::new().function("record", move |args| {
+        seen.lock().unwrap().push(args[0].display_string());
+        Ok(RuntimeValue::Unit)
+    });
+    let src = "import str { to_string }\n\nextern fn record(text: String)\n\nevent Rows(rows: [[String]], best: Option[Int])\n\nlet mut all: [[String]] = []\n\non Rows(rows, best) {\n    for row in rows {\n        all.push(row)\n    }\n    record(to_string(all))\n    record(to_string(best))\n}\n";
+    let mut compiled = compile("rows", src, host).expect("compiles");
+    let sender = compiled.executor.event_sender();
+    let thread = std::thread::spawn(move || {
+        let row = RuntimeValue::array(vec![RuntimeValue::string("a"), RuntimeValue::string("b")]);
+        let best = RuntimeValue::Option(Some(Box::new(RuntimeValue::int_i64(3))));
+        for _ in 0..2 {
+            let rows = RuntimeValue::array(vec![row.clone(), row.clone()]);
+            sender.send("Rows", vec![rows, best.clone()]);
+        }
+    });
+    compiled.executor.run_event_loop().expect("runs");
+    thread.join().unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert_eq!(log[2].matches("a").count(), 4, "{log:?}");
+    assert!(log[3].contains("Some(3)"), "{log:?}");
+}
+
 /// A sender that posts and goes while the loop is busy with its earlier
 /// events: the later ones still run (0.5: the loop saw no sender left and
 /// ended with them queued). The handler is slow on purpose, so the sender

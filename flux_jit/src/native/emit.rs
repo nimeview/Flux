@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::mem::offset_of;
 
-use cranelift::codegen::ir::{AtomicRmwOp, BlockArg, FuncRef};
+use cranelift::codegen::ir::{BlockArg, FuncRef};
 use cranelift::prelude::types::{F64, I64};
 use cranelift::prelude::*;
 use flux_ir::flat::{Bits, Cmp, FlatFn, FlatProgram, Op, Reg, Step};
@@ -594,9 +594,7 @@ impl Emit<'_, '_> {
     /// Makes what `part` holds, by pointer `shared`, its own before a change:
     /// the pointer from then on.
     fn own(&mut self, (from, at): Part, shared: Value) -> Value {
-        // Another thread may have let go of it just now.
-        let holders = self.b.ins().iadd_imm(shared, i64::from(HOLDERS));
-        let holders = self.b.ins().atomic_load(I64, PLAIN, holders);
+        let holders = self.b.ins().load(I64, PLAIN, shared, HOLDERS);
         let weak = self.b.ins().load(I64, PLAIN, shared, WEAK);
         let both = self.b.ins().bor(holders, weak);
         let others = self.b.ins().icmp_imm(IntCC::NotEqual, both, 1);
@@ -713,10 +711,9 @@ impl Emit<'_, '_> {
 
     /// Counts one more holder of what `pointer` points to.
     fn hold(&mut self, pointer: Value) {
-        let one = self.word(1);
-        let holders = self.b.ins().iadd_imm(pointer, i64::from(HOLDERS));
-        let add = AtomicRmwOp::Add;
-        self.b.ins().atomic_rmw(I64, PLAIN, add, holders, one);
+        let holders = self.b.ins().load(I64, PLAIN, pointer, HOLDERS);
+        let holders = self.b.ins().iadd_imm(holders, 1);
+        self.b.ins().store(PLAIN, holders, pointer, HOLDERS);
     }
 
     /// Writes to register `d`, as instruction `at` does, a value of the

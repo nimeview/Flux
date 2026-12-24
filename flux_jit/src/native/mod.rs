@@ -18,7 +18,7 @@ mod types;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
@@ -167,7 +167,7 @@ extern "C" fn push(to: *mut V, head: u64, bits: u64) -> i64 {
     let (to, v) = unsafe { (&mut *to, std::mem::transmute::<[u64; 2], V>([head, bits])) };
     match to {
         V::Array(items) if (items.len() as u64) < flux_value::MAX_COLLECTION_LEN => {
-            Arc::make_mut(items).push(v);
+            Rc::make_mut(items).push(v);
             0
         }
         _ => 1,
@@ -185,7 +185,7 @@ extern "C" fn push_value(to: *mut V, from: *mut V, take: u64) -> i64 {
             } else {
                 std::mem::replace(from, V::Unit)
             };
-            Arc::make_mut(items).push(v);
+            Rc::make_mut(items).push(v);
             0
         }
         _ => 1,
@@ -246,10 +246,10 @@ extern "C" fn own(v: *mut V) -> *const std::ffi::c_void {
     // that has just been made its own.
     match unsafe { &mut *v } {
         V::Array(items) => {
-            Arc::make_mut(items);
+            Rc::make_mut(items);
         }
         V::UserStruct(s) => {
-            Arc::make_mut(s);
+            Rc::make_mut(s);
         }
         _ => {}
     }

@@ -60,7 +60,7 @@ struct ReactiveState {
     /// Per `program.nodes` entry: its dependencies are recorded as it runs.
     node_dynamic: Vec<bool>,
     /// Handler indices per event, in graph order.
-    event_handlers: rustc_hash::FxHashMap<String, std::sync::Arc<[usize]>>,
+    event_handlers: rustc_hash::FxHashMap<String, std::rc::Rc<[usize]>>,
     /// Runnable watches in graph order, with the nodes that trigger each:
     /// the modules', then each instance's, in the order instances were made.
     watch_triggers: Vec<(usize, Vec<NodeId>)>,
@@ -97,9 +97,9 @@ pub struct Executor {
     pub program: CompiledProgram,
     /// Shared so a call can run a body without cloning it.
     /// Looked up on every call: a fast hash, not SipHash.
-    functions: rustc_hash::FxHashMap<String, std::sync::Arc<Function>>,
+    functions: rustc_hash::FxHashMap<String, std::rc::Rc<Function>>,
     /// The code the VM runs.
-    flat: std::sync::Arc<flat::FlatCode>,
+    flat: std::rc::Rc<flat::FlatCode>,
     /// Register stacks reused across runs of flat code.
     flat_stacks: Vec<flat::FlatStack>,
     in_watch: bool,
@@ -179,7 +179,7 @@ impl Executor {
             .iter()
             .enumerate()
             .map(|(index, f)| {
-                std::sync::Arc::new(Function {
+                std::rc::Rc::new(Function {
                     ir: f.clone(),
                     index,
                 })
@@ -187,7 +187,7 @@ impl Executor {
             .collect();
         let functions = by_index
             .iter()
-            .map(|f| (f.name.clone(), std::sync::Arc::clone(f)))
+            .map(|f| (f.name.clone(), std::rc::Rc::clone(f)))
             .collect();
 
         let mut graph = ReactiveGraph::new();
@@ -291,7 +291,7 @@ impl Executor {
                 })
                 .collect();
             if !handlers.is_empty() {
-                event_handlers.insert(name.clone(), std::sync::Arc::from(handlers));
+                event_handlers.insert(name.clone(), std::rc::Rc::from(handlers));
             }
         }
         let watch_triggers: Vec<(usize, Vec<NodeId>)> = graph
@@ -327,7 +327,7 @@ impl Executor {
             graph,
             program,
             functions,
-            flat: std::sync::Arc::new(flat),
+            flat: std::rc::Rc::new(flat),
             flat_stacks: Vec::new(),
             in_watch: false,
             defer_propagation: false,

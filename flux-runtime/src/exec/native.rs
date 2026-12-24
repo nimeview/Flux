@@ -323,7 +323,7 @@ mod with_jit {
         // SAFETY: see `parts`.
         let (this, frame) = unsafe { parts(context, frame, |e| e.flat.regs(f)) };
         // SAFETY: the executor keeps its code as long as it lives.
-        let code = unsafe { &*std::sync::Arc::as_ptr(&this.flat) };
+        let code = unsafe { &*std::rc::Rc::as_ptr(&this.flat) };
         match this.one(code, f, at as usize, frame) {
             Some(next) => next as i64,
             None => {

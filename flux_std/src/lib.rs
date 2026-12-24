@@ -183,7 +183,7 @@ pub fn call_builtin_checked(
                 .collect();
             return Some(
                 bytes
-                    .map(|b| Value::Bytes(std::sync::Arc::new(b)))
+                    .map(|b| Value::Bytes(std::rc::Rc::new(b)))
                     .ok_or(flux_value::ArithError::CastOutOfRange),
             );
         }
@@ -205,7 +205,7 @@ pub fn call_builtin_checked(
             }
             let mut entries = (**entries).clone();
             let added = entries.insert(k.clone(), v.clone());
-            return Some(added.map(|()| Value::Map(std::sync::Arc::new(entries))));
+            return Some(added.map(|()| Value::Map(std::rc::Rc::new(entries))));
         }
     }
     // `set(xs, i, v)`: `xs` with element `i` replaced; `i` must be in range.
@@ -395,7 +395,7 @@ pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
             (Value::Map(entries), k) => {
                 let mut entries = (**entries).clone();
                 entries.remove(k);
-                Some(Value::Map(std::sync::Arc::new(entries)))
+                Some(Value::Map(std::rc::Rc::new(entries)))
             }
             _ => None,
         },

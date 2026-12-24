@@ -58,17 +58,17 @@ pub(super) fn update(
                 .and_then(|i| usize::try_from(i).ok())
                 .filter(|&i| i < items.len())
                 .ok_or(ArithError::IndexOutOfBounds)?;
-            update(&mut std::sync::Arc::make_mut(items)[at], rest, value)
+            update(&mut std::rc::Rc::make_mut(items)[at], rest, value)
         }
         (Key::Index(index), RuntimeValue::Map(entries)) => {
             // `m[k] = v` adds `k`; anything deeper needs it to be there.
             if rest.is_empty() {
-                return std::sync::Arc::make_mut(entries).insert(index.clone(), value);
+                return std::rc::Rc::make_mut(entries).insert(index.clone(), value);
             }
             if !entries.contains_key(index) {
                 return Err(ArithError::KeyNotFound);
             }
-            let part = std::sync::Arc::make_mut(entries)
+            let part = std::rc::Rc::make_mut(entries)
                 .get_mut(index)
                 .ok_or(ArithError::KeyNotFound)?;
             update(part, rest, value)
@@ -78,7 +78,7 @@ pub(super) fn update(
                 debug_assert!(false, "field `{field}` checked by the type checker");
                 return Err(ArithError::KeyNotFound);
             }
-            let part = std::sync::Arc::make_mut(fields)
+            let part = std::rc::Rc::make_mut(fields)
                 .fields
                 .get_mut(field)
                 .ok_or(ArithError::KeyNotFound)?;

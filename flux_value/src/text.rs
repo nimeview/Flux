@@ -1,7 +1,7 @@
 //! The text of a `String` value.
 
 use std::ops::Deref;
-use std::sync::Arc;
+use std::rc::Rc;
 
 /// Bytes kept beside the reference count: a text up to this long is one
 /// allocation.
@@ -14,7 +14,7 @@ type Bytes = smallvec::SmallVec<[u8; INLINE]>;
 ///
 /// The bytes are always UTF-8: they come only from whole `str`s.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Text(Arc<Bytes>);
+pub struct Text(Rc<Bytes>);
 
 impl Text {
     /// What `value` displays as.
@@ -29,7 +29,7 @@ impl Text {
         let mut out = Out(Bytes::new());
         // Writing to memory does not fail.
         let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{value}"));
-        Self(Arc::new(out.0))
+        Self(Rc::new(out.0))
     }
 
     #[inline]
@@ -40,14 +40,14 @@ impl Text {
 
     /// Appends in place, unless another value holds the text too.
     pub fn push_str(&mut self, more: &str) {
-        if let Some(own) = Arc::get_mut(&mut self.0) {
+        if let Some(own) = Rc::get_mut(&mut self.0) {
             own.extend_from_slice(more.as_bytes());
             return;
         }
         let mut own = Bytes::with_capacity(self.len() + more.len());
         own.extend_from_slice(self.as_bytes());
         own.extend_from_slice(more.as_bytes());
-        self.0 = Arc::new(own);
+        self.0 = Rc::new(own);
     }
 }
 
@@ -56,13 +56,13 @@ impl From<String> for Text {
         if text.len() <= INLINE {
             return text.as_str().into();
         }
-        Self(Arc::new(Bytes::from_vec(text.into_bytes())))
+        Self(Rc::new(Bytes::from_vec(text.into_bytes())))
     }
 }
 
 impl From<&str> for Text {
     fn from(text: &str) -> Self {
-        Self(Arc::new(Bytes::from_slice(text.as_bytes())))
+        Self(Rc::new(Bytes::from_slice(text.as_bytes())))
     }
 }
 
