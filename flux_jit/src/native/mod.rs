@@ -15,7 +15,8 @@
 mod emit;
 mod types;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use flux_ir::flat::{FlatFn, FlatProgram, Op, Shape};
 use flux_value::layout::Layout;
 use flux_value::Value as V;
+use types::Facts;
 
 /// The function returned, its value in the frame's first register.
 pub const DONE: i64 = -1;
@@ -64,18 +66,45 @@ pub struct Host {
 
 type Entry = unsafe extern "C" fn(*mut Context, *mut V) -> i64;
 
-/// Functions as machine code.
+/// The functions of a program that can run as machine code, compiled once
+/// they turn out to run for long.
 pub struct Native {
-    entries: Vec<Option<Entry>>,
-    returns: Vec<Cell<u32>>,
+    /// Compiled code has the addresses of its shapes.
+    program: FlatProgram,
+    layout: Layout,
+    facts: Vec<Option<Facts>>,
+    /// Per function: whether it gains from being compiled.
+    chosen: Vec<bool>,
     /// Per function: whether it has a loop or a call.
     long: Vec<bool>,
+    entries: Vec<Cell<Option<Entry>>>,
+    /// By function and instruction: the ways into the middle of a loop.
+    loops: RefCell<HashMap<(usize, usize), Entry>>,
+    calls: Vec<Cell<u32>>,
+    returns: Vec<Cell<u32>>,
     /// See [`fail_every`]; 0 when off.
     pub fail_every: u64,
-    /// Compiled code has the addresses of these.
-    shapes: Box<[Shape]>,
+    /// See [`hot_after`].
+    pub hot_after: u32,
+    host: Host,
+    compiler: RefCell<Compiler>,
+}
+
+enum Compiler {
+    /// Nothing has been compiled yet.
+    New,
+    Ready(Box<Ready>),
+    /// This machine or some function is not supported: no more is compiled.
+    /// What was before stays, and may be running.
+    Broken(#[allow(dead_code)] Option<Box<Ready>>),
+}
+
+struct Ready {
     /// `None` once dropped.
     module: Option<JITModule>,
+    helpers: Helpers<FuncId>,
+    ids: Vec<Option<FuncId>>,
+    spare: FunctionBuilderContext,
 }
 
 /// A function that has returned to the VM this often stays there.
@@ -84,8 +113,20 @@ const RETURNS: u32 = 1000;
 /// Functions longer than this stay on the VM.
 const MAX_CODE: usize = 8000;
 
+/// So many calls, or turns of loops, make code hot. Compiling a function takes
+/// about as long as the VM needs for some ten thousand instructions.
+const HOT_AFTER: u32 = 1000;
+
 thread_local! {
     static FAIL_EVERY: Cell<u64> = const { Cell::new(0) };
+    static HOT: Cell<u32> = const { Cell::new(HOT_AFTER) };
+}
+
+/// For tests: in executors this thread makes from now on, `n` calls or turns
+/// of loops make code hot; 1 compiles everything at once, 0 is the default.
+#[doc(hidden)]
+pub fn hot_after(n: u32) {
+    HOT.set(if n == 0 { HOT_AFTER } else { n });
 }
 
 /// For tests: in what this thread compiles from now on, every `n`th check
@@ -228,151 +269,270 @@ impl<T: Copy> Helpers<T> {
     }
 }
 
-fn long(f: &FlatFn) -> bool {
-    let mut code = f.code.iter().enumerate();
-    code.any(|(at, op)| matches!(op, Op::Call { .. }) || op.target().is_some_and(|to| to <= at))
-}
-
-/// Compiles those of the functions `wanted` names that gain from it; `None`
-/// if there are none, or this machine is not supported.
-pub fn compile(p: &FlatProgram, wanted: &[bool], host: &Host) -> Option<Native> {
-    let layout = Layout::find()?;
-    let wanted: Vec<bool> = wanted
-        .iter()
-        .zip(&p.fns)
-        .map(|(w, f)| *w && f.as_ref().is_some_and(|f| f.code.len() <= MAX_CODE))
-        .collect();
-    let facts = types::analyse(p, &wanted);
-    let chosen = emit::choose(p, &facts);
-    if !chosen.contains(&true) {
-        return None;
-    }
-
-    let mut flags = settings::builder();
-    let set = [
-        ("use_colocated_libcalls", "false"),
-        ("is_pic", "false"),
-        ("opt_level", "speed"),
-        (
-            "enable_verifier",
-            if cfg!(debug_assertions) {
-                "true"
-            } else {
-                "false"
-            },
-        ),
-    ];
-    for (name, value) in set {
-        flags.set(name, value).ok()?;
-    }
-    let isa = cranelift_native::builder().ok()?;
-    let isa = isa.finish(settings::Flags::new(flags)).ok()?;
-    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-    use cranelift::prelude::types::{F64, I64 as W};
-    let named: Helpers<(&str, *const u8, &[Type], Option<Type>)> = Helpers {
-        step: ("step", host.step as *const u8, &[W, W, W, W], Some(W)),
-        finish: ("finish", host.finish as *const u8, &[W, W, W, W], Some(W)),
-        call: ("call", host.call as *const u8, &[W, W, W], Some(W)),
-        trace: ("trace", host.trace as *const u8, &[W, W, W], None),
-        copy: ("copy", copy as *const u8, &[W, W], None),
-        release: ("release", release as *const u8, &[W], None),
-        push: ("push", push as *const u8, &[W, W, W], Some(W)),
-        push_value: ("push_value", push_value as *const u8, &[W, W, W], Some(W)),
-        array: ("array", array as *const u8, &[W, W, W], None),
-        structure: ("structure", structure as *const u8, &[W, W, W], None),
-        own: ("own", own as *const u8, &[W], Some(W)),
-        float_rem: ("float_rem", float_rem as *const u8, &[F64, F64], Some(F64)),
-    };
-    named.map(|(name, address, ..)| {
-        builder.symbol(name, address);
-    });
-    let module = JITModule::new(builder);
-    // From here on dropping `native` frees the memory.
-    let mut native = Native {
-        entries: vec![None; p.fns.len()],
-        returns: vec![Cell::new(0); p.fns.len()],
-        long: p.fns.iter().map(|f| f.as_ref().is_some_and(long)).collect(),
-        fail_every: FAIL_EVERY.get(),
-        shapes: p.shapes.clone().into(),
-        module: Some(module),
-    };
-    let module = native.module.as_mut()?;
-    let mut failed = false;
-    let helpers = named.map(|(name, _, params, result)| {
-        let mut sig = module.make_signature();
-        sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
-        sig.returns.extend(result.map(AbiParam::new));
-        let id = module.declare_function(name, Linkage::Import, &sig);
-        failed |= id.is_err();
-        id.unwrap_or(FuncId::from_u32(0))
-    });
-    if failed {
-        return None;
-    }
-    let mut sig = module.make_signature();
-    sig.params.extend([AbiParam::new(W), AbiParam::new(W)]);
-    sig.returns.push(AbiParam::new(W));
-    let mut ids: Vec<Option<FuncId>> = vec![None; p.fns.len()];
-    for (i, _) in chosen.iter().enumerate().filter(|(_, c)| **c) {
-        let name = format!("flux_{i}");
-        let id = module.declare_function(&name, Linkage::Local, &sig);
-        ids[i] = Some(id.ok()?);
-    }
-    let mut spare = FunctionBuilderContext::new();
-    for (i, id) in ids.iter().enumerate() {
-        let (Some(id), Some(f), Some(facts)) =
-            (id, &p.fns[i], facts.get(i).and_then(|f| f.as_ref()))
-        else {
-            continue;
+impl Ready {
+    fn new(functions: usize, host: &Host) -> Option<Self> {
+        let mut flags = settings::builder();
+        let verify = if cfg!(debug_assertions) {
+            "true"
+        } else {
+            "false"
         };
-        let mut context = module.make_context();
-        context.func.signature = sig.clone();
-        let mut refs = |id: FuncId| module.declare_func_in_func(id, &mut context.func);
-        let helpers = helpers.map(&mut refs);
-        let callees = ids.iter().map(|id| id.map(&mut refs)).collect();
-        let builder = FunctionBuilder::new(&mut context.func, &mut spare);
-        emit::function(
-            builder,
-            emit::Input {
-                p,
-                f,
-                facts,
-                me: i,
-                layout,
-                helpers,
-                callees,
-                fail_every: native.fail_every,
-                shapes: &native.shapes,
-            },
-        );
-        module.define_function(*id, &mut context).ok()?;
+        let set = [
+            ("use_colocated_libcalls", "false"),
+            ("is_pic", "false"),
+            ("opt_level", "speed"),
+            ("enable_verifier", verify),
+        ];
+        for (name, value) in set {
+            flags.set(name, value).ok()?;
+        }
+        let isa = cranelift_native::builder().ok()?;
+        let isa = isa.finish(settings::Flags::new(flags)).ok()?;
+        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+        use cranelift::prelude::types::{F64, I64 as W};
+        let named: Helpers<(&str, *const u8, &[Type], Option<Type>)> = Helpers {
+            step: ("step", host.step as *const u8, &[W, W, W, W], Some(W)),
+            finish: ("finish", host.finish as *const u8, &[W, W, W, W], Some(W)),
+            call: ("call", host.call as *const u8, &[W, W, W], Some(W)),
+            trace: ("trace", host.trace as *const u8, &[W, W, W], None),
+            copy: ("copy", copy as *const u8, &[W, W], None),
+            release: ("release", release as *const u8, &[W], None),
+            push: ("push", push as *const u8, &[W, W, W], Some(W)),
+            push_value: ("push_value", push_value as *const u8, &[W, W, W], Some(W)),
+            array: ("array", array as *const u8, &[W, W, W], None),
+            structure: ("structure", structure as *const u8, &[W, W, W], None),
+            own: ("own", own as *const u8, &[W], Some(W)),
+            float_rem: ("float_rem", float_rem as *const u8, &[F64, F64], Some(F64)),
+        };
+        named.map(|(name, address, ..)| {
+            builder.symbol(name, address);
+        });
+        // From here on dropping `ready` frees the memory.
+        let mut ready = Self {
+            module: Some(JITModule::new(builder)),
+            helpers: named.map(|_| FuncId::from_u32(0)),
+            ids: vec![None; functions],
+            spare: FunctionBuilderContext::new(),
+        };
+        let module = ready.module.as_mut()?;
+        let mut failed = false;
+        ready.helpers = named.map(|(name, _, params, result)| {
+            let mut sig = module.make_signature();
+            sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+            sig.returns.extend(result.map(AbiParam::new));
+            let id = module.declare_function(name, Linkage::Import, &sig);
+            failed |= id.is_err();
+            id.unwrap_or(FuncId::from_u32(0))
+        });
+        (!failed).then_some(ready)
     }
-    module.finalize_definitions().ok()?;
-    for (entry, id) in native.entries.iter_mut().zip(&ids) {
-        *entry = id.map(|id| {
-            let code = module.get_finalized_function(id);
+
+    /// Compiles `parts`, functions each with the instruction it starts from,
+    /// which call only each other and what has been compiled.
+    fn compile(&mut self, n: &Native, parts: &[(usize, usize)]) -> Option<Vec<Entry>> {
+        use cranelift::prelude::types::I64;
+        let module = self.module.as_mut()?;
+        let mut sig = module.make_signature();
+        sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+        sig.returns.push(AbiParam::new(I64));
+        let before = self.ids.clone();
+        let mut new = Vec::new();
+        for &(f, start) in parts {
+            let name = format!("flux_{f}_{start}");
+            let id = module.declare_function(&name, Linkage::Local, &sig).ok()?;
+            if start == 0 {
+                self.ids[f] = Some(id);
+            }
+            new.push(id);
+        }
+        for (&(me, start), id) in parts.iter().zip(&new) {
+            let (f, facts) = (n.program.fns[me].as_ref()?, n.facts[me].as_ref()?);
+            let mut context = module.make_context();
+            context.func.signature = sig.clone();
+            let func = &mut context.func;
+            let helpers = self.helpers.map(|id| module.declare_func_in_func(id, func));
+            let mut callees = HashMap::new();
+            for callee in calls(f) {
+                if let (Some(id), false) = (self.ids[callee], callees.contains_key(&callee)) {
+                    let r = module.declare_func_in_func(id, func);
+                    if before[callee].is_some() {
+                        // The memory it is in may be too far for a short call.
+                        func.dfg.ext_funcs[r].colocated = false;
+                    }
+                    callees.insert(callee, r);
+                }
+            }
+            emit::function(
+                FunctionBuilder::new(&mut context.func, &mut self.spare),
+                emit::Input {
+                    p: &n.program,
+                    f,
+                    facts,
+                    me,
+                    start,
+                    layout: n.layout,
+                    helpers,
+                    callees,
+                    compiled: &n.chosen,
+                    fail_every: n.fail_every,
+                },
+            );
+            module.define_function(*id, &mut context).ok()?;
+        }
+        module.finalize_definitions().ok()?;
+        let entry = |id: &FuncId| {
+            let code = module.get_finalized_function(*id);
             // SAFETY: it was compiled with this signature.
             unsafe { std::mem::transmute::<*const u8, Entry>(code) }
-        });
+        };
+        Some(new.iter().map(entry).collect())
     }
-    Some(native)
+}
+
+/// The functions `f` calls.
+fn calls(f: &FlatFn) -> impl Iterator<Item = usize> + '_ {
+    f.code.iter().filter_map(|op| match op {
+        Op::Call { f, .. } => Some(usize::from(*f)),
+        _ => None,
+    })
 }
 
 impl Native {
-    pub fn compiled(&self, function: usize) -> bool {
-        self.entries.get(function).is_some_and(Option::is_some)
+    /// Finds those of the functions `wanted` names that gain from being
+    /// compiled; `None` if there are none.
+    pub fn new(p: &FlatProgram, wanted: &[bool], host: Host) -> Option<Self> {
+        let layout = Layout::find()?;
+        let wanted: Vec<bool> = wanted
+            .iter()
+            .zip(&p.fns)
+            .map(|(w, f)| *w && f.as_ref().is_some_and(|f| f.code.len() <= MAX_CODE))
+            .collect();
+        let facts = types::analyse(p, &wanted);
+        let chosen = emit::choose(p, &facts);
+        let long = |f: &FlatFn| {
+            let turns = |(at, op): (usize, &Op)| op.target().is_some_and(|to| to <= at);
+            calls(f).next().is_some() || f.code.iter().enumerate().any(turns)
+        };
+        chosen.contains(&true).then(|| Self {
+            layout,
+            facts,
+            chosen,
+            long: p.fns.iter().map(|f| f.as_ref().is_some_and(long)).collect(),
+            entries: vec![Cell::new(None); p.fns.len()],
+            loops: RefCell::default(),
+            calls: vec![Cell::new(0); p.fns.len()],
+            returns: vec![Cell::new(0); p.fns.len()],
+            fail_every: FAIL_EVERY.get(),
+            hot_after: HOT.get(),
+            host,
+            compiler: RefCell::new(Compiler::New),
+            program: p.clone(),
+        })
     }
 
-    /// Whether the VM gains from coming here for `function`: a few plain
+    /// Whether `function` can be compiled.
+    pub fn chosen(&self, function: usize) -> bool {
+        self.chosen.get(function).is_some_and(|c| *c)
+    }
+
+    pub fn compiled(&self, function: usize) -> bool {
+        let mut loops = self.loops.borrow().keys().any(|(f, _)| *f == function);
+        loops |= self
+            .entries
+            .get(function)
+            .is_some_and(|e| e.get().is_some());
+        loops
+    }
+
+    /// Whether the VM gains from having `function` compiled: a few plain
     /// instructions cost less than getting here and back.
     pub fn worth_entering(&self, function: usize) -> bool {
-        self.compiled(function) && self.long[function]
+        self.chosen(function) && self.long[function]
     }
 
-    /// Whether compiled code should go on calling `function`.
+    /// Whether `function` is compiled and does not return too often.
     #[inline]
     pub fn takes(&self, function: usize) -> bool {
-        self.compiled(function) && self.returns[function].get() < RETURNS
+        self.entries[function].get().is_some() && self.returns[function].get() < RETURNS
+    }
+
+    /// Counts a call the VM is about to make of a function that is
+    /// [`Self::worth_entering`]: whether it should come here.
+    #[inline]
+    pub fn calls(&self, function: usize) -> bool {
+        self.takes(function) || self.count(function)
+    }
+
+    #[inline(never)]
+    fn count(&self, function: usize) -> bool {
+        let n = self.calls[function].get().saturating_add(1);
+        self.calls[function].set(n);
+        // Once, so that what cannot be compiled is not tried again.
+        n == self.hot_after && self.build(function, 0) && self.takes(function)
+    }
+
+    /// Whether the VM, in a loop of `function` that has run for long, can go
+    /// on in compiled code from instruction `at`.
+    pub fn takes_loop(&self, function: usize, at: usize) -> bool {
+        // At 0 only a call can start.
+        if at == 0 || !self.chosen(function) || self.returns[function].get() >= RETURNS {
+            return false;
+        }
+        if self.loops.borrow().contains_key(&(function, at)) {
+            return true;
+        }
+        // Called again and again, it needs its loop from the start.
+        let again = self.calls[function].get() > 1 && self.entries[function].get().is_none();
+        if again && self.build(function, 0) && self.hot_after > 1 {
+            return false;
+        }
+        self.build(function, at)
+    }
+
+    /// The registers that must own nothing for [`Self::takes_loop`].
+    pub fn free(&self, function: usize, at: usize) -> impl Iterator<Item = usize> + '_ {
+        let (f, facts) = (&self.program.fns[function], &self.facts[function]);
+        let regs = f.as_ref().map_or(0, |f| f.regs);
+        (0..regs)
+            .filter(move |r| facts.as_ref().is_some_and(|f| !f.owns(at, *r)))
+            .map(usize::from)
+    }
+
+    /// Compiles `function` from instruction `start` on, and what it calls.
+    fn build(&self, function: usize, start: usize) -> bool {
+        let missing = |f: usize| self.chosen(f) && self.entries[f].get().is_none();
+        let mut parts = vec![(function, start)];
+        let mut next = 0;
+        while let Some((f, _)) = parts.get(next) {
+            for callee in self.program.fns[*f].iter().flat_map(calls) {
+                if missing(callee) && !parts.contains(&(callee, 0)) {
+                    parts.push((callee, 0));
+                }
+            }
+            next += 1;
+        }
+        let mut compiler = self.compiler.borrow_mut();
+        if let Compiler::New = *compiler {
+            let ready = Ready::new(self.entries.len(), &self.host);
+            *compiler = ready.map_or(Compiler::Broken(None), |r| Compiler::Ready(Box::new(r)));
+        }
+        let Compiler::Ready(ready) = &mut *compiler else {
+            return false;
+        };
+        let Some(entries) = ready.compile(self, &parts) else {
+            if let Compiler::Ready(ready) = std::mem::replace(&mut *compiler, Compiler::New) {
+                *compiler = Compiler::Broken(Some(ready));
+            }
+            return false;
+        };
+        for ((f, at), entry) in parts.into_iter().zip(entries) {
+            if at == 0 {
+                self.entries[f].set(Some(entry));
+            } else {
+                self.loops.borrow_mut().insert((f, at), entry);
+            }
+        }
+        true
     }
 
     /// Notes that `function` went back to the VM.
@@ -386,22 +546,33 @@ impl Native {
         self.returns.iter().map(|n| u64::from(n.get())).sum()
     }
 
-    /// Runs `function`, which is [`Self::compiled`]: [`DONE`], [`FAILED`], or
-    /// the instruction from which the VM must go on.
+    /// Runs `function`, which is compiled, from instruction `at` on: [`DONE`],
+    /// [`FAILED`], or the instruction from which the VM must go on.
     ///
     /// # Safety
-    /// `frame` has the function's registers, its arguments first; the rest of
-    /// them own nothing. So do all up to `context.end`. The other parts of
+    /// `frame` has the function's registers. Those that are not arguments, or
+    /// in a loop those that are [`Self::free`], own nothing. So do all that
+    /// follow up to `context.end`. The other parts of
     /// `context` are what they say, and the host's functions can be called.
-    pub unsafe fn enter(&self, function: usize, context: &mut Context, frame: *mut V) -> i64 {
-        match self.entries[function] {
+    pub unsafe fn enter(
+        &self,
+        function: usize,
+        at: usize,
+        context: &mut Context,
+        frame: *mut V,
+    ) -> i64 {
+        let entry = match at {
+            0 => self.entries[function].get(),
+            _ => self.loops.borrow().get(&(function, at)).copied(),
+        };
+        match entry {
             Some(entry) => entry(context, frame),
-            None => 0,
+            None => at as i64,
         }
     }
 }
 
-impl Drop for Native {
+impl Drop for Ready {
     fn drop(&mut self) {
         if let Some(module) = self.module.take() {
             // SAFETY: the entries, the only pointers into it, go with it.

@@ -4,6 +4,17 @@
 use super::Executor;
 use crate::graph::RuntimeValue;
 
+/// What came of trying to go on with a loop in compiled code.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(super) enum Went {
+    /// The VM goes on from this instruction.
+    On(usize),
+    /// The function returned this.
+    Done(RuntimeValue),
+    /// A runtime error, which names the function already.
+    Failed,
+}
+
 /// The functions of a program that are compiled.
 #[derive(Default)]
 pub(super) struct Compiled {
@@ -12,17 +23,35 @@ pub(super) struct Compiled {
     /// See `flux_jit::native::fail_every`: checks left until one fails.
     #[cfg(feature = "jit")]
     countdown: u64,
+    /// After how many turns of loops [`Executor::hot_loop`] is tried; `None`
+    /// if nothing can be compiled.
+    turns: Option<u32>,
 }
 
 impl Compiled {
-    /// Whether the VM calls `function` as compiled code.
     #[inline]
-    pub(super) fn takes(&self, function: usize) -> bool {
+    pub(super) fn turns(&self) -> Option<u32> {
+        self.turns
+    }
+
+    /// Whether `function` is compiled and does not return too often.
+    #[inline]
+    pub(super) fn ready(&self, function: usize) -> bool {
         #[cfg(feature = "jit")]
-        return self
-            .native
-            .as_ref()
-            .is_some_and(|n| n.worth_entering(function) && n.takes(function));
+        return self.native.as_ref().is_some_and(|n| n.takes(function));
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = function;
+            false
+        }
+    }
+
+    /// Counts a call of `function`, which is [`Self::may_take`]: whether it
+    /// runs as compiled code.
+    #[inline]
+    pub(super) fn calls(&self, function: usize) -> bool {
+        #[cfg(feature = "jit")]
+        return self.native.as_ref().is_some_and(|n| n.calls(function));
         #[cfg(not(feature = "jit"))]
         {
             let _ = function;
@@ -34,10 +63,14 @@ impl Compiled {
 #[cfg(not(feature = "jit"))]
 impl Compiled {
     pub(super) fn new(_: &flux_ir::flat::FlatProgram, _: &[bool]) -> Self {
-        Self {}
+        Self::default()
     }
 
     pub(super) fn has(&self, _: usize) -> bool {
+        false
+    }
+
+    pub(super) fn may_take(&self, _: usize) -> bool {
         false
     }
 }
@@ -53,13 +86,24 @@ impl Executor {
     ) -> Option<RuntimeValue> {
         None
     }
+
+    pub(super) fn hot_loop(
+        &mut self,
+        _: &mut Vec<RuntimeValue>,
+        _: usize,
+        _: usize,
+        at: usize,
+    ) -> Went {
+        Went::On(at)
+    }
 }
 
 #[cfg(feature = "jit")]
 mod with_jit {
-    use super::{Compiled, Executor, RuntimeValue};
+    use super::{Compiled, Executor, RuntimeValue, Went};
+    use crate::exec::flat::{is_plain, COUNTING, SINGLE};
     use flux_ir::flat::FlatProgram;
-    use flux_jit::native::{self, Context, Host, DONE, DONE_ON_VM, FAILED};
+    use flux_jit::native::{Context, Host, Native, DONE, DONE_ON_VM, FAILED};
     use std::ptr::addr_of_mut;
     use std::rc::Rc;
 
@@ -71,7 +115,8 @@ mod with_jit {
     const MORE: usize = 4 * 1024 * 1024;
 
     impl Compiled {
-        /// Compiles the functions `wanted` names, where that helps.
+        /// Finds which of the functions `wanted` names gain from being
+        /// compiled, which happens once they are hot.
         pub(in crate::exec) fn new(program: &FlatProgram, wanted: &[bool]) -> Self {
             let host = Host {
                 step,
@@ -79,19 +124,24 @@ mod with_jit {
                 call,
                 trace,
             };
-            let native = native::compile(program, wanted, &host).map(Rc::new);
+            let native = Native::new(program, wanted, host).map(Rc::new);
             Self {
                 countdown: native.as_ref().map_or(0, |n| n.fail_every),
+                turns: native.as_ref().map(|n| n.hot_after),
                 native,
             }
         }
 
-        /// Whether compiled code goes on calling `function`.
-        fn keeps(&self, function: usize) -> bool {
-            self.native.as_ref().is_some_and(|n| n.takes(function))
+        pub(in crate::exec) fn has(&self, function: usize) -> bool {
+            (self.native.as_ref()).is_some_and(|n| n.chosen(function))
         }
 
-        pub(in crate::exec) fn has(&self, function: usize) -> bool {
+        /// Whether the VM may call `function` as compiled code.
+        pub(in crate::exec) fn may_take(&self, function: usize) -> bool {
+            (self.native.as_ref()).is_some_and(|n| n.worth_entering(function))
+        }
+
+        pub(in crate::exec) fn compiled(&self, function: usize) -> bool {
             (self.native.as_ref()).is_some_and(|n| n.compiled(function))
         }
 
@@ -126,16 +176,68 @@ mod with_jit {
             at: usize,
             index: usize,
         ) -> Option<RuntimeValue> {
+            let native = Rc::clone(self.compiled.native.as_ref()?);
+            match self.enter(&native, regs, at, index, 0) {
+                Went::Done(value) => Some(value),
+                Went::Failed => None,
+                // Each such call in a chain of them takes native stack.
+                Went::On(next) => {
+                    stacker::maybe_grow(RESERVE, MORE, || self.go_on(&mut regs[at..], index, next))
+                }
+            }
+        }
+
+        /// The VM has been in a loop of function `index` for long, with its
+        /// registers from `at` on, and is about to do instruction `next`:
+        /// goes on in compiled code if possible.
+        #[cold]
+        #[inline(never)]
+        pub(in crate::exec) fn hot_loop(
+            &mut self,
+            regs: &mut Vec<RuntimeValue>,
+            at: usize,
+            index: usize,
+            next: usize,
+        ) -> Went {
+            let Some(native) = self.compiled.native.as_ref().map(Rc::clone) else {
+                return Went::On(next);
+            };
+            // Compiled code would overwrite those without releasing them.
+            let frame = &regs[at..];
+            if !native.takes_loop(index, next)
+                || !native.free(index, next).all(|r| is_plain(&frame[r]))
+            {
+                return Went::On(next);
+            }
+            self.enter(&native, regs, at, index, next)
+        }
+
+        /// Runs compiled function `index` from instruction `start` on.
+        fn enter(
+            &mut self,
+            native: &Native,
+            regs: &mut Vec<RuntimeValue>,
+            at: usize,
+            index: usize,
+            start: usize,
+        ) -> Went {
             let need = at + self.flat.regs(index) + SPARE;
             if regs.len() < need {
                 regs.resize(need + SPARE, RuntimeValue::Unit);
             }
-            stacker::maybe_grow(2 * RESERVE, MORE, || self.enter(&mut regs[at..], index))
+            let frame = &mut regs[at..];
+            stacker::maybe_grow(2 * RESERVE, MORE, || {
+                self.enter_here(native, frame, index, start)
+            })
         }
 
-        fn enter(&mut self, frame: &mut [RuntimeValue], index: usize) -> Option<RuntimeValue> {
-            // Runs may nest, and must not be affected by what they do.
-            let native = Rc::clone(self.compiled.native.as_ref()?);
+        fn enter_here(
+            &mut self,
+            native: &Native,
+            frame: &mut [RuntimeValue],
+            index: usize,
+            start: usize,
+        ) -> Went {
             let registers = frame.as_mut_ptr_range();
             let here = 0u8;
             let left = stacker::remaining_stack().unwrap_or(0);
@@ -150,18 +252,18 @@ mod with_jit {
                     .saturating_sub(left.saturating_sub(RESERVE)),
                 countdown,
             };
-            // SAFETY: `run_compiled` made room for the function's registers.
+            // SAFETY: `enter` made room for the function's registers.
             // Registers that hold no local or temporary in use own nothing,
             // as everywhere in the VM. `self` is used only through `context`
             // until this returns.
-            let status = unsafe { native.enter(index, &mut context, registers.start) };
+            let status = unsafe { native.enter(index, start, &mut context, registers.start) };
             self.compiled.countdown = self.compiled.restarted(context.countdown);
             match status {
-                DONE => Some(std::mem::replace(&mut frame[0], RuntimeValue::Unit)),
-                FAILED => None,
+                DONE => Went::Done(std::mem::replace(&mut frame[0], RuntimeValue::Unit)),
+                FAILED => Went::Failed,
                 next => {
                     self.compiled.returned(index);
-                    self.go_on(frame, index, next as usize)
+                    Went::On(next as usize)
                 }
             }
         }
@@ -176,7 +278,7 @@ mod with_jit {
             let mut stack = self.flat_stacks.pop().unwrap_or_default();
             let n = self.flat.regs(index);
             stack.swap(&mut frame[..n]);
-            let value = self.run_loop::<false>(&mut stack, index, next, &[], &[]);
+            let value = self.run_loop::<COUNTING>(&mut stack, index, next, &[], &[]);
             self.keep_flat_stack(stack);
             self.trap.is_none().then_some(value)
         }
@@ -186,7 +288,7 @@ mod with_jit {
         fn step(&mut self, frame: &mut [RuntimeValue], index: usize, at: usize) -> Option<usize> {
             let mut stack = self.flat_stacks.pop().unwrap_or_default();
             stack.swap(frame);
-            self.run_loop::<true>(&mut stack, index, at, &[], &[]);
+            self.run_loop::<SINGLE>(&mut stack, index, at, &[], &[]);
             let failed = self.trap.is_some();
             let next = stack.next;
             if !failed {
@@ -249,7 +351,7 @@ mod with_jit {
         match value {
             Some(value) => {
                 frame[0] = value;
-                if this.compiled.keeps(f) {
+                if this.compiled.ready(f) {
                     DONE
                 } else {
                     DONE_ON_VM

@@ -11,6 +11,17 @@ fn executor(src: &str, mode: ExecutionMode) -> Executor {
     }
 }
 
+/// An executor in which every `n`th check fails and code is hot after `hot`
+/// calls or turns of loops.
+fn compiling(src: &str, n: u64, hot: u32) -> Executor {
+    flux_jit::native::fail_every(n);
+    flux_jit::native::hot_after(hot);
+    let executor = executor(src, ExecutionMode::Jit);
+    flux_jit::native::fail_every(0);
+    flux_jit::native::hot_after(0);
+    executor
+}
+
 fn top(executor: &mut Executor) -> String {
     match executor.call("top", &[]) {
         Ok(v) => v.display_string(),
@@ -23,17 +34,20 @@ fn top(executor: &mut Executor) -> String {
 fn same(src: &str, every: &[u64]) -> (String, Vec<String>) {
     let vm = top(&mut executor(src, ExecutionMode::Vm));
     let mut names = Vec::new();
-    for n in every {
-        flux_jit::native::fail_every(*n);
-        let mut jit = executor(src, ExecutionMode::Jit);
-        flux_jit::native::fail_every(0);
+    // Compiled at the first call, or later and then from inside a loop.
+    let tries = every.iter().zip([1, 2, 1, 3, 5, 1, 2, 8].iter().cycle());
+    for (n, hot) in tries {
+        let mut jit = compiling(src, *n, *hot);
         // Twice: nothing may be left over from the first time.
         for _ in 0..2 {
             // An error ends an executor's work, so it has no second result.
             let result = top(&mut jit);
-            assert_eq!(result, vm, "every {n}th check fails in\n{src}");
+            assert_eq!(
+                result, vm,
+                "every {n}th check fails, hot after {hot}, in\n{src}"
+            );
         }
-        names = jit.jit_stats().map(|s| s.native).unwrap_or_default();
+        names.extend(jit.jit_stats().into_iter().flat_map(|s| s.native));
     }
     (vm, names)
 }
@@ -230,10 +244,8 @@ fn top() -> [Int] {\n    let a = held(1)\n    let b = now()\n    emit Ping\n    
     // `top` changes `heard`, so each run needs its own program.
     let vm = top(&mut executor(src, ExecutionMode::Vm));
     assert_eq!(vm, "[5, 1, 1, 3, 1]");
-    for n in EVERY {
-        flux_jit::native::fail_every(n);
-        let mut jit = executor(src, ExecutionMode::Jit);
-        flux_jit::native::fail_every(0);
+    for (n, hot) in EVERY.into_iter().zip([1, 1, 1, 1, 2, 2, 1, 2]) {
+        let mut jit = compiling(src, n, hot);
         assert_eq!(top(&mut jit), vm, "every {n}th check fails");
         assert!(jit.jit_stats().unwrap().native.contains(&"count".into()));
     }
@@ -249,7 +261,44 @@ fn top() -> Int {\n    let mut m: Map[Int, Int] = Map::new()\n    m[0] = 1\n    
     let mut jit = executor(src, ExecutionMode::Jit);
     top(&mut jit);
     let returns = jit.jit_stats().unwrap().returns;
-    assert!((1000..1100).contains(&returns), "{returns} returns");
+    // Each of the two gives up after 1000.
+    assert!((1000..2100).contains(&returns), "{returns} returns");
+}
+
+#[test]
+fn only_hot_code_is_compiled() {
+    let src = "fn cold(n: Int) -> Int {\n    let mut s = 0\n    for x in [n, 2] { s += x }\n    s\n}\n\
+fn often(n: Int) -> Int {\n    let mut s = n\n    while s > 3 { s -= 3 }\n    s\n}\n\
+fn once(n: Int) -> Int {\n    let mut s = 0\n    let mut i = 0\n    while i < n {\n        s += i % 7\n        i += 1\n    }\n    s\n}\n\
+fn twice(n: Int) -> Int {\n    let mut s = 0\n    let mut i = 0\n    while i < n {\n        s += often(i % 5)\n        i += 1\n    }\n    s\n}\n\
+fn top() -> (Int, Int, Int) {\n    let out = (cold(1), once(5000), twice(5000))\n    out\n}\n";
+    let mut jit = executor(src, ExecutionMode::Jit);
+    assert_eq!(top(&mut jit), top(&mut executor(src, ExecutionMode::Vm)));
+    let stats = jit.jit_stats().unwrap();
+    assert_eq!(stats.native, ["often", "once", "twice"]);
+    assert_eq!(stats.returns, 0);
+}
+
+#[test]
+fn a_loop_left_for_the_vm_is_entered_again() {
+    // Each overflow check that fails is one `return`; the loops go on.
+    let src = "fn work(n: Int) -> Int {\n    let mut s = 0\n    let mut i = 0\n    while i < n {\n        let mut j = 0\n        while j < 10 {\n            s = (s * 31 + j) % 1000003\n            j += 1\n        }\n        i += 1\n    }\n    s\n}\n\
+fn top() -> Int { work(400) }\n";
+    let vm = top(&mut executor(src, ExecutionMode::Vm));
+    let mut jit = compiling(src, 500, 20);
+    assert_eq!(top(&mut jit), vm);
+    let returns = jit.jit_stats().unwrap().returns;
+    assert!(returns > 10, "only {returns} returns");
+}
+
+#[test]
+fn an_error_after_entering_a_loop_is_traced_once() {
+    let src = "fn work(xs: [Int], n: Int) -> Int {\n    let mut s = 0\n    let mut i = 0\n    while i < n {\n        s += xs[i]\n        i += 1\n    }\n    s\n}\n\
+fn through(xs: [Int]) -> Int {\n    let a = work(xs, 9000)\n    a\n}\n\
+fn top() -> Int {\n    let mut xs: [Int] = []\n    let mut i = 0\n    while i < 8000 {\n        xs.push(i)\n        i += 1\n    }\n    through(xs)\n}\n";
+    let result = run(src, &["work", "top"]);
+    assert_eq!(result.matches("at work").count(), 1, "{result}");
+    assert_eq!(result.matches("  at ").count(), 3, "{result}");
 }
 
 #[test]

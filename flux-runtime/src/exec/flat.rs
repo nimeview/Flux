@@ -14,7 +14,7 @@ use std::sync::Arc;
 use flux_ir::flat::{self, Bits, Cmp, FlatFn, Op, Shape, Step, Variant, Wrap};
 use flux_value::{ArithError, BitOp, FloatWidth, IntWidth, Name, NumOp, Payload};
 
-use super::native::Compiled;
+use super::native::{Compiled, Went};
 use super::place::{self, Key};
 use super::values::{
     display_fn_name, extract_variant_payload, index_value, to_runtime, variant_tag_eq,
@@ -57,6 +57,14 @@ enum Way {
     Compiled,
 }
 
+/// The modes of [`Executor::run_loop`]. In all but the first, long loops and
+/// functions called often go on as compiled code.
+const PLAIN: u8 = 0;
+pub(super) const COUNTING: u8 = 1;
+/// Does one instruction, with all it calls, and leaves the number of the next
+/// in the stack.
+pub(super) const SINGLE: u8 = 2;
+
 impl FlatCode {
     pub(super) fn new(
         program: &flux_ir::CompiledProgram,
@@ -89,7 +97,7 @@ impl FlatCode {
             .zip(native)
             .enumerate()
             .map(|(i, (f, native))| match (native, f.act) {
-                _ if compiled.takes(i) => Way::Compiled,
+                _ if compiled.may_take(i) => Way::Compiled,
                 _ if compiled.has(i) => Way::Here,
                 (false, false) => Way::Here,
                 (true, false) => Way::Native,
@@ -206,7 +214,7 @@ macro_rules! float64 {
 
 /// Holds nothing that must be released.
 #[inline(always)]
-fn is_plain(v: &RuntimeValue) -> bool {
+pub(super) fn is_plain(v: &RuntimeValue) -> bool {
     matches!(
         v,
         RuntimeValue::Int { .. }
@@ -472,7 +480,7 @@ impl Executor {
     /// has counted the call; `args` are as many as its parameters.
     pub(super) fn run_flat(&mut self, index: usize, args: &[RuntimeValue]) -> RuntimeValue {
         let mut stack = self.flat_stacks.pop().unwrap_or_default();
-        let value = if self.compiled.takes(index) {
+        let value = if self.compiled.may_take(index) && self.compiled.calls(index) {
             self.run_compiled_on(&mut stack, index, args, &[])
         } else {
             self.run_flat_on(&mut stack, index, args, &[])
@@ -490,14 +498,14 @@ impl Executor {
     /// Whether a call of function `callee` takes a
     /// frame of the running loop.
     #[inline(always)]
-    pub(super) fn calls_here(&self, code: &FlatCode, callee: usize) -> bool {
+    pub(super) fn calls_here<const MODE: u8>(&self, code: &FlatCode, callee: usize) -> bool {
         // Compiled code that failed once is not tried again.
         match code.ways[callee] {
             Way::Here => true,
             Way::Native => self.vm_only,
             Way::Act => self.in_batch(),
             Way::NativeAct => self.vm_only && self.in_batch(),
-            Way::Compiled => !self.compiled.takes(callee),
+            Way::Compiled => MODE == PLAIN || !self.compiled.calls(callee),
         }
     }
 
@@ -518,7 +526,7 @@ impl Executor {
         let index = self.functions.get(name)?.index;
         let f = code.fns.get(index)?.as_ref()?;
         let fits = usize::from(f.params) == argc + captured;
-        (fits && self.calls_here(code, index)).then_some((index, f))
+        (fits && self.calls_here::<COUNTING>(code, index)).then_some((index, f))
     }
 
     /// The graph node an instruction names; without one, raises an error.
@@ -646,13 +654,16 @@ impl Executor {
         args: &[RuntimeValue],
         more: &[RuntimeValue],
     ) -> RuntimeValue {
-        self.run_loop::<false>(stack, index, 0, args, more)
+        if self.compiled.turns().is_some() {
+            self.run_loop::<COUNTING>(stack, index, 0, args, more)
+        } else {
+            self.run_loop::<PLAIN>(stack, index, 0, args, more)
+        }
     }
 
     /// Runs from instruction `start` on, whose registers are set when it is
-    /// not the first. With `SINGLE`, does that one instruction, with all it
-    /// calls, and leaves the number of the next in `stack`.
-    pub(super) fn run_loop<const SINGLE: bool>(
+    /// not the first. `MODE` is [`PLAIN`], [`COUNTING`], or [`SINGLE`].
+    pub(super) fn run_loop<const MODE: u8>(
         &mut self,
         stack: &mut FlatStack,
         index: usize,
@@ -680,6 +691,14 @@ impl Executor {
         // SAFETY: `start` is 0 or an instruction compiled code came to.
         let mut ip = unsafe { f.code.as_ptr().add(start) };
         let mut done = false;
+        // Turns of loops until one counts as hot.
+        let every = match MODE {
+            PLAIN => u32::MAX,
+            _ => self.compiled.turns().unwrap_or(u32::MAX),
+        };
+        let mut turns = every;
+        // Whether the current error names the function that runs.
+        let mut named = false;
 
         // SAFETY (both): `verify` bounds every register by `f.regs` and every
         // jump by `f.code`, the last instruction does not fall through, and
@@ -753,7 +772,7 @@ impl Executor {
                 }
             };
         }
-        macro_rules! jump {
+        macro_rules! goto {
             ($t:expr) => {
                 // SAFETY: `verify` bounds every jump by `f.code`; a caller's
                 // `pc` came from its own code.
@@ -878,11 +897,43 @@ impl Executor {
                     return $make(value);
                 };
                 f = back;
-                jump!(caller.pc);
+                goto!(caller.pc);
                 // SAFETY: the caller's frame fitted when it was entered, and
                 // `regs` never shrinks while code runs.
                 frame = unsafe { regs.as_mut_ptr().add(base) };
                 $put!(caller.d, value)
+            }};
+        }
+        // Goes to instruction `$t` of the function. Back, that is a turn of a
+        // loop; after many, compiled code may take over.
+        macro_rules! jump {
+            ($t:expr) => {{
+                let t = $t as usize;
+                // On its own, so that the plain loop has none of it even
+                // before it is optimized.
+                if MODE != PLAIN {
+                    let back = t < pc!();
+                    goto!(t);
+                    if back {
+                        turns -= 1;
+                        if turns == 0 {
+                            turns = every;
+                            let went = self.hot_loop(regs, base, function, t);
+                            // SAFETY: as in `enter`; `regs` may have moved.
+                            frame = unsafe { regs.as_mut_ptr().add(base) };
+                            match went {
+                                Went::On(next) => goto!(next),
+                                Went::Done(v) => leave!(v, std::convert::identity, put),
+                                Went::Failed => {
+                                    named = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    goto!(t);
+                }
             }};
         }
         macro_rules! set {
@@ -937,7 +988,7 @@ impl Executor {
         }
 
         loop {
-            if SINGLE {
+            if MODE == SINGLE {
                 if done && frames.is_empty() {
                     *next = pc!();
                     return RuntimeValue::Unit;
@@ -1265,13 +1316,13 @@ impl Executor {
                 Op::Call { d, a, f: callee } => {
                     let callee = usize::from(callee);
                     match &code.fns[callee] {
-                        Some(next) if self.calls_here(code, callee) => {
+                        Some(next) if self.calls_here::<MODE>(code, callee) => {
                             if self.call_depth >= flux_value::MAX_CALL_DEPTH {
                                 fail!(ArithError::CallDepthExceeded)
                             }
                             enter!(callee, next, a, d);
                         }
-                        Some(_) if code.ways[callee] == Way::Compiled => {
+                        Some(_) if MODE != PLAIN && code.ways[callee] == Way::Compiled => {
                             if self.call_depth >= flux_value::MAX_CALL_DEPTH {
                                 fail!(ArithError::CallDepthExceeded)
                             }
@@ -1430,7 +1481,9 @@ impl Executor {
         // A runtime error: name each frame, innermost first, as returning
         // through them one by one would.
         loop {
-            self.name_frame(function, pc);
+            if MODE == PLAIN || !std::mem::take(&mut named) {
+                self.name_frame(function, pc);
+            }
             let Some(caller) = frames.pop() else {
                 break;
             };

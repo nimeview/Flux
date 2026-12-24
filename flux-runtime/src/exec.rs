@@ -627,7 +627,7 @@ impl Executor {
     pub fn jit_stats(&self) -> Option<flux_jit::JitStats> {
         let mut stats = self.backend.jit_stats()?;
         stats.native = (self.program.functions.iter().enumerate())
-            .filter(|(i, _)| self.compiled.has(*i))
+            .filter(|(i, _)| self.compiled.compiled(*i))
             .map(|(_, f)| f.name.clone())
             .collect();
         stats.returns = self.compiled.returns();

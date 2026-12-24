@@ -6,7 +6,7 @@ use std::mem::offset_of;
 use cranelift::codegen::ir::{BlockArg, FuncRef};
 use cranelift::prelude::types::{F64, I64};
 use cranelift::prelude::*;
-use flux_ir::flat::{Bits, Cmp, FlatFn, FlatProgram, Op, Reg, Shape, Step};
+use flux_ir::flat::{Bits, Cmp, FlatFn, FlatProgram, Op, Reg, Step};
 use flux_ir::IrValue;
 use flux_value::layout::{Layout, DATA, HOLDERS, INSIDE, TRUTH, WEAK};
 use flux_value::Names;
@@ -23,11 +23,14 @@ pub(super) struct Input<'a> {
     pub f: &'a FlatFn,
     pub facts: &'a Facts,
     pub me: usize,
+    /// Where it starts: 0, or where a loop comes back to.
+    pub start: usize,
     pub layout: Layout,
     pub helpers: Helpers<FuncRef>,
-    pub callees: Vec<Option<FuncRef>>,
+    pub callees: HashMap<usize, FuncRef>,
+    /// Per function: whether it can be called as machine code.
+    pub compiled: &'a [bool],
     pub fail_every: u64,
-    pub shapes: &'a [Shape],
 }
 
 fn is_number(kind: Kind) -> bool {
@@ -165,7 +168,6 @@ struct Emit<'a, 'b> {
     blocks: Vec<Option<Block>>,
     variables: HashMap<u32, Variable>,
     exits: Vec<Exit>,
-    compiled: Vec<bool>,
 }
 
 pub(super) fn function(mut b: FunctionBuilder<'_>, i: Input<'_>) {
@@ -181,7 +183,6 @@ pub(super) fn function(mut b: FunctionBuilder<'_>, i: Input<'_>) {
         }
     }
     blocks[0].get_or_insert_with(|| b.create_block());
-    let compiled = i.callees.iter().map(Option::is_some).collect();
     let mut e = Emit {
         b,
         i,
@@ -190,7 +191,6 @@ pub(super) fn function(mut b: FunctionBuilder<'_>, i: Input<'_>) {
         blocks,
         variables: HashMap::new(),
         exits: Vec::new(),
-        compiled,
     };
     e.all();
     e.b.seal_all_blocks();
@@ -201,17 +201,27 @@ impl Emit<'_, '_> {
     fn all(&mut self) {
         let n = self.i.f.code.len();
         self.declare();
-        let params: Vec<Reg> = (0..self.i.f.params).collect();
-        for r in params.iter().copied() {
-            let held = self.i.facts.held(0, r);
-            if self.i.facts.live(0, r) && held.kind != Kind::Any {
-                let wrong = self.exit(0, &params);
+        let start = self.i.start;
+        // All parameters, so that none is taken for a number and leaks.
+        let given: Vec<Reg> = match start {
+            0 => (0..self.i.f.params).collect(),
+            _ => (0..self.i.f.regs)
+                .filter(|r| self.i.facts.live(start, *r))
+                .collect(),
+        };
+        for r in given.iter().copied() {
+            let held = self.i.facts.held(start, r);
+            if held.kind != Kind::Any {
+                let wrong = self.exit(start, &given);
                 let v = self.load_checked(self.frame, offset(r), held.kind, wrong);
                 self.define(held, v);
             }
         }
+        if let Some(to) = self.blocks[start] {
+            self.jump(to);
+        }
         // Whether the code so far goes on to the next instruction.
-        let mut open = true;
+        let mut open = false;
         for at in 0..n {
             if let Some(block) = self.blocks[at] {
                 if open {
@@ -652,7 +662,7 @@ impl Emit<'_, '_> {
     fn instruction(&mut self, at: usize) -> bool {
         let (p, f, facts) = (self.i.p, self.i.f, self.i.facts);
         let op = f.code[at];
-        if !direct(p, f, facts, at, &self.compiled) {
+        if !direct(p, f, facts, at, self.i.compiled) {
             self.step(at);
             return true;
         }
@@ -848,7 +858,7 @@ impl Emit<'_, '_> {
                 self.write(at, part, v);
             }
             Op::Struct { d, a, s } => {
-                let shape = &self.i.shapes[usize::from(s)];
+                let shape = &self.i.p.shapes[usize::from(s)];
                 (a..a + shape.order.len() as Reg).for_each(|r| self.store_register(at, r));
                 let (to, from) = (self.address(d), self.address(a));
                 let shape = self.word(std::ptr::from_ref(shape) as i64);
@@ -958,7 +968,8 @@ impl Emit<'_, '_> {
     }
 
     fn call_function(&mut self, at: usize, d: Reg, a: Reg, callee: usize) {
-        let (Some(target), Some(f)) = (self.i.callees[callee], &self.i.p.fns[callee]) else {
+        let (Some(target), Some(f)) = (self.i.callees.get(&callee).copied(), &self.i.p.fns[callee])
+        else {
             return self.step(at);
         };
         let helpers = self.i.helpers;

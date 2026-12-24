@@ -76,7 +76,7 @@ impl Executor {
         args: &[RuntimeValue],
     ) -> RuntimeValue {
         if let Some((index, stack)) = &mut callback.flat {
-            if self.calls_here(&self.flat, *index) {
+            if self.calls_here::<{ super::flat::COUNTING }>(&self.flat, *index) {
                 if self.call_depth >= flux_value::MAX_CALL_DEPTH {
                     self.raise(flux_value::ArithError::CallDepthExceeded);
                     return RuntimeValue::Unit;
@@ -88,7 +88,8 @@ impl Executor {
             }
         }
         if let Some((index, stack)) = &mut callback.flat {
-            if self.compiled.takes(*index) && self.call_depth < flux_value::MAX_CALL_DEPTH {
+            // `calls_here` has counted the call.
+            if self.compiled.ready(*index) && self.call_depth < flux_value::MAX_CALL_DEPTH {
                 self.call_depth += 1;
                 let value = self.run_compiled_on(stack, *index, args, callback.captured);
                 self.call_depth -= 1;

@@ -42,8 +42,10 @@ fn results(src: &str, calls: &[&str]) -> (String, Vec<String>) {
     // Compiled code must be able to go back to the VM anywhere.
     let every = 1 + src.len() as u64 % 40;
     flux_jit::native::fail_every(every);
+    flux_jit::native::hot_after(1 + src.len() as u32 % 3);
     let jit = run_on(&src, calls, ExecutionMode::Jit);
     flux_jit::native::fail_every(0);
+    flux_jit::native::hot_after(0);
     assert_eq!(vm, jit, "every {every}th check fails in\n{src}");
     (format!("{src}\n{}", calls.join(" ")), vm)
 }
