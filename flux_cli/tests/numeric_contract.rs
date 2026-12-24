@@ -2,20 +2,11 @@
 //!
 //! Every case computes a derived binding `r`. The VM result is the reference;
 //! the JIT must produce the same value or the same runtime error, and must have
-//! compiled `r` natively rather than falling back to the VM.
-
-use std::sync::{Mutex, MutexGuard, OnceLock};
+//! compiled the code for `r`.
 
 use flux_cli::pipeline::{compile_with_mode, source_from};
 use flux_diagnostics::FluxError;
 use flux_runtime::{ExecutionMode, RuntimeValue};
-
-fn jit_test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
 
 #[derive(Debug)]
 enum Want {
@@ -315,6 +306,7 @@ fn cases() -> Vec<(&'static str, String, Want)> {
 /// Value of `r`, or the runtime error message. Also reports whether a JIT run
 /// compiled `r` natively.
 fn run(src: &str, mode: ExecutionMode) -> (Result<String, String>, bool) {
+    flux_jit::native::hot_after(1);
     let source = source_from("contract.fl", format!("{src}\n"));
     match compile_with_mode(source, mode) {
         Ok(compiled) => {
@@ -323,10 +315,17 @@ fn run(src: &str, mode: ExecutionMode) -> (Result<String, String>, bool) {
                 .get_value("r")
                 .map(|v: RuntimeValue| v.display_string())
                 .expect("binding `r`");
+            // A value that cannot change is computed as the module starts.
+            let derived = compiled.executor.program.nodes.iter();
+            let derived = derived.filter(|n| n.kind == flux_ir::NodeKind::Derived);
+            let code = match derived.into_iter().any(|n| n.name == "r") {
+                true => "r",
+                false => "init",
+            };
             let native = compiled
                 .executor
                 .jit_stats()
-                .is_some_and(|s| !s.fallback_nodes.iter().any(|n| n == "r"));
+                .is_some_and(|s| s.compiled.iter().any(|n| n == code));
             (Ok(value), native)
         }
         Err(failed) => {
@@ -368,10 +367,8 @@ fn vm_follows_numeric_contract() {
 
 #[test]
 fn jit_matches_vm_on_numeric_contract() {
-    let _guard = jit_test_lock();
     let mut failures = Vec::new();
     for (name, src, _) in cases() {
-        flux_jit::reset_host_for_tests();
         let (vm, _) = run(&src, ExecutionMode::Vm);
         let (jit, native) = run(&src, ExecutionMode::Jit);
         if vm != jit {
@@ -379,7 +376,7 @@ fn jit_matches_vm_on_numeric_contract() {
         }
         // An error aborts startup before stats can be read; values must be native.
         if jit.is_ok() && !native {
-            failures.push(format!("{name}: `r` fell back to the VM"));
+            failures.push(format!("{name}: `r` was not compiled"));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
@@ -389,10 +386,9 @@ fn jit_matches_vm_on_numeric_contract() {
 /// assignments do not happen, in either engine, and the executor records it.
 #[test]
 fn handler_error_aborts_remaining_statements() {
-    let _guard = jit_test_lock();
     let src = "event Tick(n: Int)\nlet mut a = 1\nlet mut b = 0\non Tick(n) {\n    b = 10 / n\n    a = 100\n}\n";
+    flux_jit::native::hot_after(1);
     for mode in [ExecutionMode::Vm, ExecutionMode::Jit] {
-        flux_jit::reset_host_for_tests();
         let mut ex = compile_with_mode(source_from("handler.fl", src), mode)
             .expect("compiles")
             .executor;
@@ -434,10 +430,9 @@ fn handler_error_aborts_remaining_statements() {
 /// so the `else` branch cannot assign or emit.
 #[test]
 fn error_in_if_condition_runs_no_branch() {
-    let _guard = jit_test_lock();
     let src = "event Tick(n: Int)\nevent Other\nlet mut a = 0\nlet mut b = 0\nlet mut c = 0\non Tick(n) {\n    if 10 / n > 0 {\n        a = 1\n    } else {\n        b = 2\n        emit Other\n    }\n}\non Other {\n    c = 3\n}\n";
+    flux_jit::native::hot_after(1);
     for mode in [ExecutionMode::Vm, ExecutionMode::Jit] {
-        flux_jit::reset_host_for_tests();
         let mut ex = compile_with_mode(source_from("if_trap.fl", src), mode)
             .expect("compiles")
             .executor;

@@ -11,10 +11,11 @@
 
 use std::sync::Arc;
 
-use flux_ir::flat::{self, Bits, Cmp, FlatFn, Op, Shape, Step, Variant, Wrap};
-use flux_value::{ArithError, BitOp, FloatWidth, IntWidth, Name, NumOp, Payload};
+use flux_ir::flat::{self, Cmp, FlatFn, Op, Shape, Step, Variant};
+use flux_value::{ArithError, FloatWidth, IntWidth, Name, NumOp, Payload};
 
 use super::native::{Compiled, Went};
+use super::one::bits;
 use super::place::{self, Key};
 use super::values::{
     display_fn_name, extract_variant_payload, index_value, to_runtime, variant_tag_eq,
@@ -39,6 +40,9 @@ pub(super) struct FlatCode {
     functions: Vec<Arc<Function>>,
     /// Per function: how a call must treat it.
     ways: Vec<Way>,
+    /// Per code: it has something to count in [`COUNTING`] mode, a loop or a
+    /// call.
+    counts: Vec<bool>,
     bodies: flat::Bodies,
 }
 
@@ -47,29 +51,21 @@ pub(super) struct FlatCode {
 enum Way {
     /// In a frame of the caller's loop.
     Here,
-    /// The JIT compiled it, so a call must offer it that first.
-    Native,
     /// An `act fn`: outside a batch, a call is one.
     Act,
-    /// Both.
-    NativeAct,
     /// Its bytecode is compiled: see [`Compiled`].
     Compiled,
 }
 
-/// The modes of [`Executor::run_loop`]. In all but the first, long loops and
+/// The modes of [`Executor::run_loop`]. In the second, long loops and
 /// functions called often go on as compiled code.
 const PLAIN: u8 = 0;
 pub(super) const COUNTING: u8 = 1;
-/// Does one instruction, with all it calls, and leaves the number of the next
-/// in the stack.
-pub(super) const SINGLE: u8 = 2;
 
 impl FlatCode {
     pub(super) fn new(
         program: &flux_ir::CompiledProgram,
         functions: Vec<Arc<Function>>,
-        native: Vec<bool>,
         jit: bool,
     ) -> Result<(Self, Compiled), ExecutorError> {
         // It recurses over expressions, which can nest deeply.
@@ -85,45 +81,71 @@ impl FlatCode {
         for f in flat.fns.iter().flatten() {
             flat::verify(f, &flat).map_err(ExecutorError::Invalid)?;
         }
-        // An `act fn` needs more than a call.
-        let wanted: Vec<bool> = functions.iter().map(|f| jit && !f.act).collect();
+        let consts: Vec<_> = flat.consts.iter().map(to_runtime).collect();
+        let unit = |v: &Variant| RuntimeValue::user_enum(v.type_name, v.name, Payload::None);
+        let units: Vec<_> = flat.variants.iter().map(unit).collect();
+        // An `act fn` needs more than a call. The other bodies need not.
+        let act = |i: usize| functions.get(i).is_some_and(|f| f.act);
+        let wanted: Vec<bool> = (0..flat.fns.len()).map(|i| jit && !act(i)).collect();
         let compiled = if jit {
-            Compiled::new(&flat, &wanted)
+            Compiled::new(&flat, &wanted, &consts, &units)
         } else {
             Compiled::default()
         };
         let ways = functions
             .iter()
-            .zip(native)
             .enumerate()
-            .map(|(i, (f, native))| match (native, f.act) {
+            .map(|(i, f)| match f.act {
                 _ if compiled.may_take(i) => Way::Compiled,
-                _ if compiled.has(i) => Way::Here,
-                (false, false) => Way::Here,
-                (true, false) => Way::Native,
-                (false, true) => Way::Act,
-                (true, true) => Way::NativeAct,
+                true => Way::Act,
+                false => Way::Here,
             })
             .collect();
+        let counts = |f: &Option<FlatFn>| {
+            let ops = f.iter().flat_map(|f| f.code.iter().enumerate());
+            let mut counted = ops.map(|(at, op)| match op {
+                Op::Call { .. } | Op::CallValue { .. } | Op::CallNamed { .. } => true,
+                _ => op.target().is_some_and(|to| to <= at),
+            });
+            // In tests that is where a body is compiled when it first runs.
+            compiled.turns() == Some(1) || counted.any(|c| c)
+        };
+        let counts = flat.fns.iter().map(counts).collect();
         let names = |f: &Option<FlatFn>| {
             f.iter()
                 .flat_map(|f| &f.names)
                 .map(|n| flux_std::direct(n))
                 .collect()
         };
-        let unit = |v: &Variant| RuntimeValue::user_enum(v.type_name, v.name, Payload::None);
         let code = Self {
             library: flat.fns.iter().map(names).collect(),
             fns: flat.fns,
-            consts: flat.consts.iter().map(to_runtime).collect(),
+            consts,
             shapes: flat.shapes,
-            units: flat.variants.iter().map(unit).collect(),
+            units,
             variants: flat.variants,
             functions,
             ways,
+            counts,
             bodies: flat.bodies,
         };
         Ok((code, compiled))
+    }
+
+    /// The names of the code whose index `f` accepts.
+    #[cfg(feature = "jit")]
+    pub(super) fn names_where(&self, f: impl Fn(usize) -> bool) -> Vec<String> {
+        (self.fns.iter().enumerate())
+            .filter(|(i, _)| f(*i))
+            .filter_map(|(i, code)| {
+                let name = &code.as_ref()?.name;
+                Some(if (self.bodies.handlers..self.bodies.init).contains(&i) {
+                    format!("on {}", super::live::event_shown(name))
+                } else {
+                    display_fn_name(name)
+                })
+            })
+            .collect()
     }
 
     /// How many registers function `index` has.
@@ -135,6 +157,35 @@ impl FlatCode {
     #[cfg(feature = "jit")]
     pub(super) fn params(&self, index: usize) -> usize {
         self.fns[index].as_ref().map_or(0, |f| f.params.into())
+    }
+
+    pub(super) fn function(&self, index: usize) -> Option<&FlatFn> {
+        self.fns[index].as_ref()
+    }
+
+    pub(super) fn constant(&self, k: usize) -> &RuntimeValue {
+        &self.consts[k]
+    }
+
+    pub(super) fn shape(&self, s: usize) -> &Shape {
+        &self.shapes[s]
+    }
+
+    pub(super) fn variant(&self, e: usize) -> Variant {
+        self.variants[e]
+    }
+
+    /// Variant `e` without a payload.
+    pub(super) fn unit(&self, e: usize) -> &RuntimeValue {
+        &self.units[e]
+    }
+
+    pub(super) fn called(&self, f: usize) -> &Arc<Function> {
+        &self.functions[f]
+    }
+
+    pub(super) fn library(&self, function: usize, name: usize) -> Option<flux_std::Direct> {
+        self.library[function][name]
     }
 
     pub(super) fn bodies(&self) -> &flat::Bodies {
@@ -162,9 +213,6 @@ pub(super) struct FlatStack {
     /// Between runs no register holds a shared value.
     pub(super) regs: Vec<RuntimeValue>,
     frames: Vec<Frame>,
-    /// After a run of one instruction: the number of the next.
-    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-    pub(super) next: usize,
 }
 
 #[cfg(feature = "jit")]
@@ -179,7 +227,7 @@ impl FlatStack {
 }
 
 #[inline(always)]
-fn int(n: i64) -> RuntimeValue {
+pub(super) fn int(n: i64) -> RuntimeValue {
     RuntimeValue::Int {
         width: IntWidth::I64,
         bits: n as u64,
@@ -233,7 +281,7 @@ fn release(v: &mut RuntimeValue) {
 }
 
 #[inline(always)]
-fn copy(v: &RuntimeValue) -> RuntimeValue {
+pub(super) fn copy(v: &RuntimeValue) -> RuntimeValue {
     if is_plain(v) {
         // SAFETY: a plain value owns nothing, so its bytes are a copy of it.
         unsafe { std::ptr::read(v) }
@@ -244,7 +292,11 @@ fn copy(v: &RuntimeValue) -> RuntimeValue {
 
 /// The cases the loop does not handle itself.
 #[inline(never)]
-fn arith(op: NumOp, a: &RuntimeValue, b: &RuntimeValue) -> Result<RuntimeValue, ArithError> {
+pub(super) fn arith(
+    op: NumOp,
+    a: &RuntimeValue,
+    b: &RuntimeValue,
+) -> Result<RuntimeValue, ArithError> {
     if let (NumOp::Add, RuntimeValue::String(a), RuntimeValue::String(b)) = (op, a, b) {
         return Ok(RuntimeValue::string(flux_value::concat_strings(a, b)?));
     }
@@ -264,7 +316,7 @@ fn holds<T: PartialOrd>(c: Cmp, a: T, b: T) -> bool {
 }
 
 #[inline(never)]
-fn compare(c: Cmp, a: &RuntimeValue, b: &RuntimeValue) -> bool {
+pub(super) fn compare(c: Cmp, a: &RuntimeValue, b: &RuntimeValue) -> bool {
     match c {
         Cmp::Eq => flux_value::values_equal(a, b),
         Cmp::Ne => !flux_value::values_equal(a, b),
@@ -279,7 +331,7 @@ fn compare(c: Cmp, a: &RuntimeValue, b: &RuntimeValue) -> bool {
 
 /// What a `for` loop goes over: an array nothing else changes, whose elements
 /// it can move out one by one.
-fn loop_items(items: RuntimeValue) -> RuntimeValue {
+pub(super) fn loop_items(items: RuntimeValue) -> RuntimeValue {
     match items {
         // Shared with the variable it came from: a change to that one copies.
         RuntimeValue::Array(_) => items,
@@ -294,23 +346,9 @@ fn loop_items(items: RuntimeValue) -> RuntimeValue {
     }
 }
 
-fn next_item(items: &mut RuntimeValue, at: usize) -> Option<RuntimeValue> {
-    let RuntimeValue::Array(items) = items else {
-        return None;
-    };
-    let item = items.get(at)?;
-    if is_plain(item) {
-        return Some(item.clone());
-    }
-    Some(match Arc::get_mut(items) {
-        Some(items) => std::mem::replace(&mut items[at], RuntimeValue::Unit),
-        None => items[at].clone(),
-    })
-}
-
 /// Field `name` of a struct.
 #[inline(always)]
-fn field(v: &RuntimeValue, (name, hint): (Name, usize)) -> &RuntimeValue {
+pub(super) fn field(v: &RuntimeValue, (name, hint): (Name, usize)) -> &RuntimeValue {
     let found = match v {
         RuntimeValue::UserStruct(s) => s.fields.named(name, hint),
         _ => None,
@@ -322,7 +360,7 @@ fn field(v: &RuntimeValue, (name, hint): (Name, usize)) -> &RuntimeValue {
 /// `a + b` where nothing else needs `a`: a string grows in place, so that
 /// building one piece by piece does not copy it each time.
 #[inline(never)]
-fn append(a: &mut RuntimeValue, b: &RuntimeValue) -> Result<(), ArithError> {
+pub(super) fn append(a: &mut RuntimeValue, b: &RuntimeValue) -> Result<(), ArithError> {
     let (RuntimeValue::String(a), RuntimeValue::String(b)) = (a, b) else {
         return Err(ArithError::Internal);
     };
@@ -334,7 +372,7 @@ fn append(a: &mut RuntimeValue, b: &RuntimeValue) -> Result<(), ArithError> {
 }
 
 #[inline(never)]
-fn new_struct(shape: &Shape, values: &mut [RuntimeValue]) -> RuntimeValue {
+pub(super) fn new_struct(shape: &Shape, values: &mut [RuntimeValue]) -> RuntimeValue {
     RuntimeValue::user_struct(shape.type_name, shape.fields(values))
 }
 
@@ -348,7 +386,7 @@ fn load(regs: &mut [RuntimeValue], at: usize, values: &[RuntimeValue]) {
 
 /// Moves `values` to the end of the array `items`.
 #[inline(never)]
-fn extend(items: &mut RuntimeValue, values: &mut [RuntimeValue]) {
+pub(super) fn extend(items: &mut RuntimeValue, values: &mut [RuntimeValue]) {
     if let RuntimeValue::Array(items) = items {
         let values = values.iter_mut();
         Arc::make_mut(items).extend(values.map(|v| std::mem::replace(v, RuntimeValue::Unit)));
@@ -356,7 +394,7 @@ fn extend(items: &mut RuntimeValue, values: &mut [RuntimeValue]) {
 }
 
 #[inline(never)]
-fn new_closure(function: Name, captured: &mut [RuntimeValue]) -> RuntimeValue {
+pub(super) fn new_closure(function: Name, captured: &mut [RuntimeValue]) -> RuntimeValue {
     let captured = captured
         .iter_mut()
         .map(|v| std::mem::replace(v, RuntimeValue::Unit))
@@ -365,12 +403,12 @@ fn new_closure(function: Name, captured: &mut [RuntimeValue]) -> RuntimeValue {
 }
 
 #[inline(never)]
-fn new_enum(variant: Variant, payload: Payload) -> RuntimeValue {
+pub(super) fn new_enum(variant: Variant, payload: Payload) -> RuntimeValue {
     RuntimeValue::user_enum(variant.type_name, variant.name, payload)
 }
 
 #[inline]
-fn is_variant(v: &RuntimeValue, name: &Name) -> bool {
+pub(super) fn is_variant(v: &RuntimeValue, name: &Name) -> bool {
     match v {
         RuntimeValue::UserEnum(e) => e.variant == *name,
         other => variant_tag_eq(Some(other), name),
@@ -379,7 +417,7 @@ fn is_variant(v: &RuntimeValue, name: &Name) -> bool {
 
 /// Field `name` of what a variant carries.
 #[inline(never)]
-fn payload_field(v: &RuntimeValue, (name, hint): (Name, usize)) -> RuntimeValue {
+pub(super) fn payload_field(v: &RuntimeValue, (name, hint): (Name, usize)) -> RuntimeValue {
     if let RuntimeValue::UserEnum(e) = v {
         if let Payload::Fields(fields) = &e.payload {
             if let Some(v) = fields.named(name, hint) {
@@ -392,7 +430,7 @@ fn payload_field(v: &RuntimeValue, (name, hint): (Name, usize)) -> RuntimeValue 
 
 /// The part of `root` that `steps` reach through `keys`, ready to be
 /// changed; `None` if something other than arrays and structs is on the way.
-fn find_place<'a>(
+pub(super) fn find_place<'a>(
     root: &'a mut RuntimeValue,
     steps: &[Step],
     mut keys: &[RuntimeValue],
@@ -452,7 +490,7 @@ fn part_of(
 
 /// Replaces a part [`find_place`] does not reach.
 #[inline(never)]
-fn set_place(
+pub(super) fn set_place(
     root: &mut RuntimeValue,
     steps: &[Step],
     keys: &[RuntimeValue],
@@ -499,12 +537,9 @@ impl Executor {
     /// frame of the running loop.
     #[inline(always)]
     pub(super) fn calls_here<const MODE: u8>(&self, code: &FlatCode, callee: usize) -> bool {
-        // Compiled code that failed once is not tried again.
         match code.ways[callee] {
             Way::Here => true,
-            Way::Native => self.vm_only,
             Way::Act => self.in_batch(),
-            Way::NativeAct => self.vm_only && self.in_batch(),
             Way::Compiled => MODE == PLAIN || !self.compiled.calls(callee),
         }
     }
@@ -531,7 +566,7 @@ impl Executor {
 
     /// The graph node an instruction names; without one, raises an error.
     #[inline]
-    fn node_at(&mut self, own: bool, n: u16) -> Option<NodeId> {
+    pub(super) fn node_at(&mut self, own: bool, n: u16) -> Option<NodeId> {
         if !own {
             return Some(NodeId(n.into()));
         }
@@ -544,7 +579,7 @@ impl Executor {
     }
 
     #[inline(never)]
-    fn write_node(&mut self, own: bool, n: u16, value: RuntimeValue) {
+    pub(super) fn write_node(&mut self, own: bool, n: u16, value: RuntimeValue) {
         if let Some(id) = self.node_at(own, n) {
             self.set_source_node(id, value);
         }
@@ -552,7 +587,7 @@ impl Executor {
 
     /// The part of a source that `place` names.
     #[inline(never)]
-    fn source_part(
+    pub(super) fn source_part(
         &mut self,
         place: &flat::Place,
         keys: &[RuntimeValue],
@@ -567,7 +602,7 @@ impl Executor {
     /// of its value while that happens, so it is changed in place rather
     /// than copied; it gets it back either way.
     #[inline(never)]
-    fn set_source_part(
+    pub(super) fn set_source_part(
         &mut self,
         place: &flat::Place,
         keys: &[RuntimeValue],
@@ -596,7 +631,7 @@ impl Executor {
     /// The current value of a reactive value, recording that it was read;
     /// `None` after a runtime error.
     #[inline(never)]
-    fn read_node(&mut self, own: bool, n: u16) -> Option<&RuntimeValue> {
+    pub(super) fn read_node(&mut self, own: bool, n: u16) -> Option<&RuntimeValue> {
         let id = self.node_at(own, n)?;
         self.record_dep(id);
         self.refresh(id);
@@ -654,7 +689,7 @@ impl Executor {
         args: &[RuntimeValue],
         more: &[RuntimeValue],
     ) -> RuntimeValue {
-        if self.compiled.turns().is_some() {
+        if self.compiled.turns().is_some() && self.flat.counts[index] {
             self.run_loop::<COUNTING>(stack, index, 0, args, more)
         } else {
             self.run_loop::<PLAIN>(stack, index, 0, args, more)
@@ -662,7 +697,7 @@ impl Executor {
     }
 
     /// Runs from instruction `start` on, whose registers are set when it is
-    /// not the first. `MODE` is [`PLAIN`], [`COUNTING`], or [`SINGLE`].
+    /// not the first. `MODE` is [`PLAIN`] or [`COUNTING`].
     pub(super) fn run_loop<const MODE: u8>(
         &mut self,
         stack: &mut FlatStack,
@@ -673,7 +708,7 @@ impl Executor {
     ) -> RuntimeValue {
         let code = Arc::clone(&self.flat);
         let code = &*code;
-        let FlatStack { regs, frames, next } = stack;
+        let FlatStack { regs, frames } = stack;
         let Some(mut f) = code.fns[index].as_ref() else {
             return RuntimeValue::Unit;
         };
@@ -690,7 +725,6 @@ impl Executor {
         // The next instruction.
         // SAFETY: `start` is 0 or an instruction compiled code came to.
         let mut ip = unsafe { f.code.as_ptr().add(start) };
-        let mut done = false;
         // Turns of loops until one counts as hot.
         let every = match MODE {
             PLAIN => u32::MAX,
@@ -861,15 +895,6 @@ impl Executor {
                 frame = unsafe { regs.as_mut_ptr().add(base) };
             }};
         }
-        // Moves the `$n` values from `$a` on into a vector.
-        macro_rules! collect {
-            ($a:expr, $n:expr) => {
-                span!($a, $n)
-                    .iter_mut()
-                    .map(|v| std::mem::replace(v, RuntimeValue::Unit))
-                    .collect::<Vec<_>>()
-            };
-        }
         // Leaves the loop if what just ran raised an error.
         macro_rules! check {
             () => {
@@ -988,13 +1013,6 @@ impl Executor {
         }
 
         loop {
-            if MODE == SINGLE {
-                if done && frames.is_empty() {
-                    *next = pc!();
-                    return RuntimeValue::Unit;
-                }
-                done = true;
-            }
             // SAFETY: see above.
             let op = unsafe { &*ip };
             // At most one past the end.
@@ -1057,14 +1075,7 @@ impl Executor {
                     put!(d, RuntimeValue::Bool(!v));
                 }
                 Op::Bits { op, d, a, b } => {
-                    let op = match op {
-                        Bits::And => BitOp::And,
-                        Bits::Or => BitOp::Or,
-                        Bits::Xor => BitOp::Xor,
-                        Bits::Shl => BitOp::Shl,
-                        Bits::Shr => BitOp::Shr,
-                    };
-                    set!(d, flux_value::bitwise(op, &at!(a), &at!(b)))
+                    set!(d, flux_value::bitwise(bits(op), &at!(a), &at!(b)))
                 }
                 Op::BitNot { d, a } => set!(d, flux_value::bit_not(&at!(a))),
                 Op::Compare { c, d, a, b } => {
@@ -1080,11 +1091,6 @@ impl Executor {
                     &float64!(x) => put_float!(d, f64::from_bits(x)),
                     a => set!(d, flux_value::cast(a, "Float64")),
                 },
-                Op::Cast { d, a, ty } => {
-                    let v = flux_value::cast(&at!(a), &f.names[usize::from(ty)]);
-                    release!(a);
-                    set!(d, v)
-                }
 
                 Op::Jump { t } => jump!(t),
                 Op::JumpIf { when, a, t } => {
@@ -1119,9 +1125,6 @@ impl Executor {
                         .map(|v| std::mem::replace(v, RuntimeValue::Unit))
                         .collect();
                     put!(d, RuntimeValue::array(items));
-                }
-                Op::Extend { d, a, n } => {
-                    extend(&mut r!(d), span!(a, usize::from(n)));
                 }
                 Op::Index { d, a, i } => {
                     if let (RuntimeValue::Array(items), &int64!(at)) = (&at!(a), &at!(i)) {
@@ -1258,17 +1261,6 @@ impl Executor {
                         put!(d, new_enum(variant, fields));
                     }
                 }
-                Op::Wrap { w, d, a } => {
-                    let v = Box::new(value!(a));
-                    put!(
-                        d,
-                        match w {
-                            Wrap::Some => RuntimeValue::Option(Some(v)),
-                            Wrap::Ok => RuntimeValue::Ok(v),
-                            Wrap::Err => RuntimeValue::Err(v),
-                        }
-                    );
-                }
                 Op::IsVariant { d, a, n } => {
                     let v = is_variant(&at!(a), &f.names[usize::from(n)]);
                     put!(d, RuntimeValue::Bool(v));
@@ -1306,7 +1298,7 @@ impl Executor {
                         int64!(at) => at as usize,
                         _ => usize::MAX,
                     };
-                    if let Some(item) = next_item(&mut r!(a), at) {
+                    if let Some(item) = r!(a).next_item(at) {
                         put_int!(a + 1, at as i64 + 1);
                         put!(d, item);
                         jump!(t);
@@ -1348,15 +1340,6 @@ impl Executor {
                         }
                     }
                 }
-                Op::CallNamed { argc, d, a, name } => {
-                    let args = span!(a, usize::from(argc));
-                    let result = self.call_function(&f.names[usize::from(name)], args);
-                    args.fill(RuntimeValue::Unit);
-                    if self.trap.is_some() {
-                        break;
-                    }
-                    put!(d, result);
-                }
                 Op::Library { argc, d, a, name } => {
                     let args = span!(a, usize::from(argc));
                     let name = usize::from(name);
@@ -1372,10 +1355,6 @@ impl Executor {
                     put!(d, result);
                 }
 
-                Op::Closure { count, d, a, n } => {
-                    let captured = span!(a, usize::from(count));
-                    put!(d, new_closure(f.names[usize::from(n)], captured));
-                }
                 Op::CallValue { argc, d, a } => {
                     let callee = take!(a);
                     let argc = usize::from(argc);
@@ -1412,68 +1391,34 @@ impl Executor {
                     self.write_node(own, n, v);
                     check!();
                 }
-                Op::LetGo { own, a, n } => {
-                    let Some(id) = self.node_at(own, n) else {
-                        break;
-                    };
-                    self.let_go(id, Some(&at!(a)));
-                }
-                Op::SourcePart { d, p, i } => {
-                    let place = &f.places[usize::from(p)];
-                    let part = self.source_part(place, span!(i, place.keys()), f);
-                    set!(d, part)
-                }
-                Op::SetSource { p, i, v } => {
-                    let place = &f.places[usize::from(p)];
-                    let v = value!(v);
-                    let keys = span!(i, place.keys());
-                    let result = self.set_source_part(place, keys, v, f);
-                    if i >= f.locals {
-                        for key in keys.iter_mut().filter(|k| !is_plain(k)) {
-                            *key = RuntimeValue::Unit;
-                        }
-                    }
-                    if let Err(e) = result {
-                        fail!(e)
-                    }
-                    check!();
-                }
-                Op::Emit { argc, a, n } => {
-                    let values = collect!(a, usize::from(argc));
-                    self.emit_values(&f.names[usize::from(n)], values);
-                    check!();
-                }
-
-                Op::Member { d, a, n } => {
-                    let v = self.read_member_at(&at!(a), usize::from(n));
-                    check!();
-                    put!(d, v);
-                }
-                Op::Construct { argc, d, a, t } => {
-                    let args = collect!(a, usize::from(argc));
-                    let v = self.construct(usize::from(t), args);
-                    check!();
-                    put!(d, v);
-                }
-                Op::CallMember { d, a, f: callee } => {
-                    let func = &code.functions[usize::from(callee)];
-                    let args = span!(a, func.params.len() + 1);
-                    let result = self.call_member_fn(func, args);
-                    args.fill(RuntimeValue::Unit);
-                    check!();
-                    put!(d, result);
-                }
-                Op::EmitMember { argc, a, n } => {
-                    let values = collect!(a, usize::from(argc) + 1);
-                    self.emit_member(&f.names[usize::from(n)], values);
-                    check!();
-                }
                 // A number is read before its register can be reused.
                 Op::Return { a } => match at!(a) {
                     int64!(n) => leave!(n as i64, int, put_int),
                     float64!(n) => leave!(f64::from_bits(n), float, put_float),
                     _ => leave!(take!(a), std::convert::identity, put),
                 },
+                Op::Member { d, a, n } => {
+                    let v = self.read_member_at(&at!(a), usize::from(n));
+                    check!();
+                    put!(d, v);
+                }
+                Op::Cast { .. }
+                | Op::Extend { .. }
+                | Op::Wrap { .. }
+                | Op::Closure { .. }
+                | Op::CallNamed { .. }
+                | Op::LetGo { .. }
+                | Op::SourcePart { .. }
+                | Op::SetSource { .. }
+                | Op::Emit { .. }
+                | Op::Construct { .. }
+                | Op::CallMember { .. }
+                | Op::EmitMember { .. } => {
+                    let regs = span!(0u16, usize::from(f.regs));
+                    if self.one(code, function, pc!() - 1, regs).is_none() {
+                        break;
+                    }
+                }
             }
         }
 

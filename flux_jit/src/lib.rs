@@ -1,49 +1,14 @@
-//! Cranelift JIT backend for Flux.
-//!
-//! # Architecture
-//!
-//! ```text
-//! flux_ir::CompiledProgram
-//!      │
-//!      ▼
-//! JitEngine::compile()   – translates IR → Cranelift IR → native code
-//!      │
-//!      ▼
-//! JitEngine::eval_expr() – called by JitExecutor instead of the VM stack
-//! JitEngine::run_stmts() – JIT-compiled stmt bodies (watch/on/fn)
-//! ```
-//!
-//! Strings, user enums, and arrays use `flux_value` heap stores. Bodies that
-//! `emit` run on the VM, which runs handlers at the `emit`.
+//! Cranelift JIT for Flux: [`native`] compiles the VM's bytecode to machine
+//! code that works on the VM's own registers.
 
-mod cache;
-mod compiler;
-mod host;
 pub mod native;
 
-pub use cache::{cache_key, get_or_compile, JIT_CACHE_VERSION};
-pub use compiler::{JitEngine, JitStats, JitTables, SlotLayout};
-pub use flux_value::{
-    get_array, get_enum, get_string, intern_string, store_enum, tagged_to_value, value_to_tagged,
-    TaggedVal,
-};
-
-/// Eligibility predicates exported for tests and tooling.
-pub fn code_is_jit_numeric(
-    code: &[flux_ir::Inst],
-    jit_fns: &std::collections::HashSet<String>,
-) -> bool {
-    compiler::numeric::is_numeric_code(code, jit_fns)
-}
-
-pub fn stmts_are_jit_numeric(
-    stmts: &[flux_ir::IrStmt],
-    jit_fns: &std::collections::HashSet<String>,
-) -> bool {
-    compiler::numeric::stmts_numeric(stmts, jit_fns)
-}
-
-pub fn reset_host_for_tests() {
-    flux_value::clear_for_tests();
-    cache::clear_for_tests();
+/// What the JIT did so far in one run of a program.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JitStats {
+    /// The code that is compiled: functions by name, and `on Event`, `watch`,
+    /// and derived values by theirs. Only code that is hot gets here.
+    pub compiled: Vec<String>,
+    /// How often compiled code left the rest of a function to the VM.
+    pub returns: u64,
 }

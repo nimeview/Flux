@@ -1,19 +1,10 @@
 //! VM/JIT parity beyond numbers. The VM is the reference: each case must give
-//! the same value (including its width) or the same error on both engines. A
-//! case marked native must really run as compiled code, so that a fallback to
-//! the VM cannot make the comparison pass by itself.
-
-use std::sync::{Mutex, MutexGuard, OnceLock};
+//! the same value (including its width) or the same error on both engines. Each
+//! must really be compiled, so that running it on the VM twice cannot make
+//! the comparison pass by itself.
 
 use flux_cli::pipeline::{compile_with_mode, source_from};
 use flux_runtime::{ExecutionMode, RuntimeValue};
-
-fn jit_test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-}
 
 const PRELUDE: &str = "import collections { len, range, get }\n\
 import math { abs, min, max, clamp, sqrt, floor, ceil, pow }\n\
@@ -27,15 +18,16 @@ fn level(c: Color) -> Int {\n    match c {\n        Level(n) => n,\n        Wrap
 
 /// Outcome of `t()` on one engine, and whether `t` ran natively.
 fn outcome(src: &str, args: &[RuntimeValue], mode: ExecutionMode) -> (String, bool) {
+    flux_jit::native::hot_after(1);
     let mut compiled = match compile_with_mode(source_from("<parity>", src), mode) {
         Ok(compiled) => compiled,
         Err(failed) => return (format!("compile: {:?}", failed.diagnostics.errors), false),
     };
+    let result = compiled.executor.call("t", args);
     let native = compiled
         .executor
         .jit_stats()
-        .is_some_and(|stats| !stats.fallback_nodes.iter().any(|n| n == "t"));
-    let result = compiled.executor.call("t", args);
+        .is_some_and(|stats| stats.compiled.iter().any(|n| n == "t"));
     (
         match result {
             Ok(value) => format!("{value:?}"),
@@ -45,23 +37,18 @@ fn outcome(src: &str, args: &[RuntimeValue], mode: ExecutionMode) -> (String, bo
     )
 }
 
-fn check(cases: &[(&str, bool)]) {
-    let _guard = jit_test_lock();
+fn check(cases: &[&str]) {
     let mut failures = Vec::new();
-    for (body, want_native) in cases {
+    for body in cases {
         let src = format!("{PRELUDE}fn t() {{\n    {body}\n}}\n");
-        flux_jit::reset_host_for_tests();
         let (vm, _) = outcome(&src, &[], ExecutionMode::Vm);
-        flux_jit::reset_host_for_tests();
         let (jit, native) = outcome(&src, &[], ExecutionMode::Jit);
         if vm.starts_with("compile:") {
             failures.push(format!("{body}\n  does not compile: {vm}"));
         } else if vm != jit {
             failures.push(format!("{body}\n  vm:  {vm}\n  jit: {jit}"));
-        } else if native != *want_native {
-            failures.push(format!(
-                "{body}\n  native = {native}, expected {want_native} ({vm})"
-            ));
+        } else if !native {
+            failures.push(format!("{body}\n  was not compiled ({vm})"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -70,136 +57,133 @@ fn check(cases: &[(&str, bool)]) {
 #[test]
 fn integers_of_every_width() {
     check(&[
-        ("200u8 + 55u8", true),
-        ("200u8 + 100u8", true),
-        ("0u8 - 1u8", true),
-        ("100i8 + 27i8", true),
-        ("100i8 + 28i8", true),
-        ("-128i8 / -1i8", true),
-        ("-128i8 % -1i8", true),
-        ("2147483647i32 + 1i32", true),
-        ("1i32 + 2i64", true),
-        ("1u8 + 1i32", true),
-        ("18446744073709551615u64", true),
-        ("18446744073709551615u64 + 1u64", true),
-        ("9223372036854775807 + 1", true),
-        ("-9223372036854775808 / -1", true),
-        ("-9223372036854775808 % -1", true),
-        ("9223372036854775807 * 2", true),
-        ("5 % -3", true),
-        ("-5 / 2", true),
-        ("-5 % 2", true),
-        ("1 / 0", true),
-        ("1 % 0", true),
-        ("-(1u8 as Int)", true),
-        ("-(-9223372036854775807 - 1)", true),
-        ("1u8 < 2i32", true),
-        ("255u8 == 255i32", true),
-        ("300 as UInt8", true),
-        ("-1 as UInt64", true),
-        ("255u8 as Int8", true),
-        ("255u8 as Int", true),
-        ("127 as Int8", true),
+        "200u8 + 55u8",
+        "200u8 + 100u8",
+        "0u8 - 1u8",
+        "100i8 + 27i8",
+        "100i8 + 28i8",
+        "-128i8 / -1i8",
+        "-128i8 % -1i8",
+        "2147483647i32 + 1i32",
+        "1i32 + 2i64",
+        "1u8 + 1i32",
+        "18446744073709551615u64",
+        "18446744073709551615u64 + 1u64",
+        "9223372036854775807 + 1",
+        "-9223372036854775808 / -1",
+        "-9223372036854775808 % -1",
+        "9223372036854775807 * 2",
+        "5 % -3",
+        "-5 / 2",
+        "-5 % 2",
+        "1 / 0",
+        "1 % 0",
+        "-(1u8 as Int)",
+        "-(-9223372036854775807 - 1)",
+        "1u8 < 2i32",
+        "255u8 == 255i32",
+        "300 as UInt8",
+        "-1 as UInt64",
+        "255u8 as Int8",
+        "255u8 as Int",
+        "127 as Int8",
     ]);
 }
 
 #[test]
 fn floats() {
     check(&[
-        ("1.5 + 2.25", true),
-        ("1.0 / 0.0", true),
-        ("-1.0 / 0.0", true),
-        ("0.0 / 0.0", true),
-        ("5.5 % 2.0", true),
-        ("-5.5 % 2.0", true),
-        ("1.0 % 0.0", true),
-        ("100000000000000000000.0 * 100000000000000000000.0", true),
-        ("0.1 + 0.2", true),
-        ("0.1f32 + 0.2f32", true),
-        ("1.5f32 + 1.5", true),
-        ("1 + 2.5", true),
-        ("(0.0 / 0.0) == (0.0 / 0.0)", true),
-        ("(0.0 / 0.0) != (0.0 / 0.0)", true),
-        ("(0.0 / 0.0) < 1.0", true),
-        ("(0.0 / 0.0) > 1.0", true),
-        ("-0.0 == 0.0", true),
-        ("-(0.0)", true),
-        ("1 == 1.0", true),
-        ("1 < 1.5", true),
-        ("9007199254740993 == 9007199254740992.0", true),
-        ("2.9 as Int", true),
-        ("-2.9 as Int", true),
-        ("100000000000000000000.0 as Int", true),
-        ("(0.0 / 0.0) as Int", true),
-        ("3 as Float", true),
-        ("0.1 as Float32", true),
-        (
-            "100000000000000000000000000000000000000000000.0 as Float32",
-            true,
-        ),
+        "1.5 + 2.25",
+        "1.0 / 0.0",
+        "-1.0 / 0.0",
+        "0.0 / 0.0",
+        "5.5 % 2.0",
+        "-5.5 % 2.0",
+        "1.0 % 0.0",
+        "100000000000000000000.0 * 100000000000000000000.0",
+        "0.1 + 0.2",
+        "0.1f32 + 0.2f32",
+        "1.5f32 + 1.5",
+        "1 + 2.5",
+        "(0.0 / 0.0) == (0.0 / 0.0)",
+        "(0.0 / 0.0) != (0.0 / 0.0)",
+        "(0.0 / 0.0) < 1.0",
+        "(0.0 / 0.0) > 1.0",
+        "-0.0 == 0.0",
+        "-(0.0)",
+        "1 == 1.0",
+        "1 < 1.5",
+        "9007199254740993 == 9007199254740992.0",
+        "2.9 as Int",
+        "-2.9 as Int",
+        "100000000000000000000.0 as Int",
+        "(0.0 / 0.0) as Int",
+        "3 as Float",
+        "0.1 as Float32",
+        "100000000000000000000000000000000000000000000.0 as Float32",
     ]);
 }
 
 #[test]
 fn math_builtins() {
     check(&[
-        ("abs(-3)", true),
-        ("abs(-9223372036854775807 - 1)", true),
-        ("abs(-1.5)", true),
-        ("min(1, 2)", true),
-        ("max(1, 2)", true),
-        ("min(1.5, 2.5)", true),
-        ("max(0.0 / 0.0, 1.0)", true),
-        ("clamp(5, 0, 3)", true),
-        ("clamp(-1, 0, 3)", true),
-        ("clamp(1.5, 0.0, 1.0)", true),
-        ("sqrt(4.0)", true),
-        ("sqrt(-1.0)", true),
-        ("floor(1.5)", true),
-        ("ceil(1.5)", true),
-        ("floor(-1.5)", true),
-        ("pow(2, 10)", true),
-        ("pow(2, 100)", true),
-        ("pow(2, -1)", true),
-        ("pow(2.0, 0.5)", true),
+        "abs(-3)",
+        "abs(-9223372036854775807 - 1)",
+        "abs(-1.5)",
+        "min(1, 2)",
+        "max(1, 2)",
+        "min(1.5, 2.5)",
+        "max(0.0 / 0.0, 1.0)",
+        "clamp(5, 0, 3)",
+        "clamp(-1, 0, 3)",
+        "clamp(1.5, 0.0, 1.0)",
+        "sqrt(4.0)",
+        "sqrt(-1.0)",
+        "floor(1.5)",
+        "ceil(1.5)",
+        "floor(-1.5)",
+        "pow(2, 10)",
+        "pow(2, 100)",
+        "pow(2, -1)",
+        "pow(2.0, 0.5)",
     ]);
 }
 
 #[test]
 fn booleans_and_short_circuit() {
     check(&[
-        ("!true", true),
-        ("true && false", true),
-        ("false && (1 / 0 == 1)", true),
-        ("true || (1 / 0 == 1)", true),
-        ("true && (1 / 0 == 1)", true),
-        ("false || (1 / 0 == 1)", true),
-        ("true == false", true),
-        ("if 1 < 2 { 10 } else { 1 / 0 }", true),
-        ("if 1 > 2 { 1 / 0 } else { 20 }", true),
-        ("if 1 / 0 == 1 { 1 } else { 2 }", true),
+        "!true",
+        "true && false",
+        "false && (1 / 0 == 1)",
+        "true || (1 / 0 == 1)",
+        "true && (1 / 0 == 1)",
+        "false || (1 / 0 == 1)",
+        "true == false",
+        "if 1 < 2 { 10 } else { 1 / 0 }",
+        "if 1 > 2 { 1 / 0 } else { 20 }",
+        "if 1 / 0 == 1 { 1 } else { 2 }",
     ]);
 }
 
 #[test]
 fn strings() {
     check(&[
-        ("\"a\" + \"b\"", true),
-        ("\"\" + \"\"", true),
-        ("\"h\u{e9}llo \" + \"\u{540d}\u{524d} \u{1F389}\"", true),
-        ("\"a\" == \"a\"", true),
-        ("\"a\" != \"a\"", true),
-        ("\"a\" == \"b\"", true),
-        ("\"a\" + \"b\" == \"ab\"", true),
-        ("str_len(\"h\u{e9}llo\")", true),
-        ("str_len(\"\")", true),
-        ("len(\"abc\")", true),
-        ("str_contains(\"abc\", \"b\")", true),
-        ("str_starts_with(\"abc\", \"ab\")", true),
-        ("str_ends_with(\"abc\", \"bc\")", true),
-        ("str_to_lower(\"AbC\")", true),
-        ("str_to_upper(\"h\u{e9}llo\")", true),
-        ("let a = \"x\"\n    let b = a + a\n    b + b", true),
+        "\"a\" + \"b\"",
+        "\"\" + \"\"",
+        "\"h\u{e9}llo \" + \"\u{540d}\u{524d} \u{1F389}\"",
+        "\"a\" == \"a\"",
+        "\"a\" != \"a\"",
+        "\"a\" == \"b\"",
+        "\"a\" + \"b\" == \"ab\"",
+        "str_len(\"h\u{e9}llo\")",
+        "str_len(\"\")",
+        "len(\"abc\")",
+        "str_contains(\"abc\", \"b\")",
+        "str_starts_with(\"abc\", \"ab\")",
+        "str_ends_with(\"abc\", \"bc\")",
+        "str_to_lower(\"AbC\")",
+        "str_to_upper(\"h\u{e9}llo\")",
+        "let a = \"x\"\n    let b = a + a\n    b + b",
     ]);
 }
 
@@ -207,123 +191,110 @@ fn strings() {
 #[test]
 fn to_string_and_interpolation() {
     check(&[
-        ("\"v={1 + 1}\"", true),
-        ("\"{1}{2} and {\"s\"}\"", true),
-        ("to_string(9223372036854775807)", true),
-        ("to_string(-1)", true),
-        ("to_string(255u8)", true),
-        ("to_string(1.0)", true),
-        ("to_string(0.1 + 0.2)", true),
-        ("to_string(1.0 / 0.0)", true),
-        ("to_string(-1.0 / 0.0)", true),
-        ("to_string(0.0 / 0.0)", true),
-        ("to_string(true)", true),
-        ("to_string(\"h\u{e9}llo\")", true),
-        ("to_string([1, 2, 3])", true),
-        ("to_string([\"a\", \"b\"])", true),
-        ("to_string([[1.5], []])", true),
-        ("to_string(Red)", true),
-        ("to_string(Level(3))", true),
-        ("to_string(Named(\"x\"))", true),
-        ("to_string(Wrap(Wrap(Level(1))))", true),
-        ("\"{1 / 0}\"", true),
-        (
-            "let mut s = \"\"\n    for i in range(0, 3) {\n        s = s + \"{i},\"\n    }\n    s",
-            true,
-        ),
+        "\"v={1 + 1}\"",
+        "\"{1}{2} and {\"s\"}\"",
+        "to_string(9223372036854775807)",
+        "to_string(-1)",
+        "to_string(255u8)",
+        "to_string(1.0)",
+        "to_string(0.1 + 0.2)",
+        "to_string(1.0 / 0.0)",
+        "to_string(-1.0 / 0.0)",
+        "to_string(0.0 / 0.0)",
+        "to_string(true)",
+        "to_string(\"h\u{e9}llo\")",
+        "to_string([1, 2, 3])",
+        "to_string([\"a\", \"b\"])",
+        "to_string([[1.5], []])",
+        "to_string(Red)",
+        "to_string(Level(3))",
+        "to_string(Named(\"x\"))",
+        "to_string(Wrap(Wrap(Level(1))))",
+        "\"{1 / 0}\"",
+        "let mut s = \"\"\n    for i in range(0, 3) {\n        s = s + \"{i},\"\n    }\n    s",
     ]);
 }
 
 #[test]
 fn arrays() {
     check(&[
-        ("[1, 2][0]", true),
-        ("[1, 2][1]", true),
-        ("[1, 2][2]", true),
-        ("[1, 2][0 - 1]", true),
-        ("[[1], [2, 3]][1][1]", true),
-        ("[[1], [2, 3]][1]", true),
-        ("[1.5, 2.5][1]", true),
-        ("[\"a\", \"b\"][1]", true),
-        ("[true, false][1]", true),
-        ("[1u8, 2u8][1]", true),
-        ("[1u8, 2u8][1] + 255u8", true),
-        ("len([1, 2, 3])", true),
-        ("len([[1], [2]])", true),
-        ("len(range(5))", true),
-        ("range(3)", true),
-        ("range(1, 4)", true),
-        ("range(5, 0, -2)", true),
-        ("range(0, 3, 0)", true),
-        ("range(100000000000)", true),
-        ("[1, 2] == [1, 2]", true),
-        ("[1, 2] == [1, 3]", true),
-        ("[[1], [2]] == [[1], [2]]", true),
-        ("[\"a\"] == [\"a\"]", true),
-        ("[0.0 / 0.0] == [0.0 / 0.0]", true),
-        ("[1, 2]", true),
-        (
-            "let mut s = 0\n    for x in [1, 2, 3] {\n        s = s + x\n    }\n    s",
-            true,
-        ),
-        (
-            "let mut s = \"\"\n    for x in [\"a\", \"b\"] {\n        s = s + x\n    }\n    s",
-            true,
-        ),
-        (
-            "let mut s = 0\n    for x in range(0) {\n        s = s + 1\n    }\n    s",
-            true,
-        ),
-        ("let xs = [1, 2]\n    let ys = xs\n    ys[0] + xs[1]", true),
+        "[1, 2][0]",
+        "[1, 2][1]",
+        "[1, 2][2]",
+        "[1, 2][0 - 1]",
+        "[[1], [2, 3]][1][1]",
+        "[[1], [2, 3]][1]",
+        "[1.5, 2.5][1]",
+        "[\"a\", \"b\"][1]",
+        "[true, false][1]",
+        "[1u8, 2u8][1]",
+        "[1u8, 2u8][1] + 255u8",
+        "len([1, 2, 3])",
+        "len([[1], [2]])",
+        "len(range(5))",
+        "range(3)",
+        "range(1, 4)",
+        "range(5, 0, -2)",
+        "range(0, 3, 0)",
+        "range(100000000000)",
+        "[1, 2] == [1, 2]",
+        "[1, 2] == [1, 3]",
+        "[[1], [2]] == [[1], [2]]",
+        "[\"a\"] == [\"a\"]",
+        "[0.0 / 0.0] == [0.0 / 0.0]",
+        "[1, 2]",
+        "let mut s = 0\n    for x in [1, 2, 3] {\n        s = s + x\n    }\n    s",
+        "let mut s = \"\"\n    for x in [\"a\", \"b\"] {\n        s = s + x\n    }\n    s",
+        "let mut s = 0\n    for x in range(0) {\n        s = s + 1\n    }\n    s",
+        "let xs = [1, 2]\n    let ys = xs\n    ys[0] + xs[1]",
     ]);
 }
 
 #[test]
 fn enums() {
     check(&[
-        ("Red", true),
-        ("Named(\"x\")", true),
-        ("Level(3)", true),
-        ("Wrap(Wrap(Level(3)))", true),
-        ("Red == Red", true),
-        ("Level(1) == Level(1)", true),
-        ("Level(1) == Level(2)", true),
-        ("Named(\"a\") == Named(\"a\")", true),
-        ("Red == Level(1)", true),
-        ("level(Wrap(Wrap(Level(3))))", true),
-        ("match Named(\"z\") {\n        Named(s) => s + \"!\",\n        _ => \"\"\n    }", true),
-        ("match Level(2) {\n        Level(0) => 1,\n        Level(n) => n * 2,\n        _ => 0\n    }", true),
-        ("[Red, Level(1)][1]", true),
-        ("match [Red, Level(4)][1] {\n        Level(n) => n,\n        _ => 0\n    }", true),
-        ("match Wrap(Level(5)) {\n        Wrap(Level(n)) => n,\n        _ => 0\n    }", true),
-        ("match 3 {\n        1 => 10,\n        3 => 30,\n        _ => 0\n    }", true),
-        ("match \"b\" {\n        \"a\" => 1,\n        \"b\" => 2,\n        _ => 0\n    }", true),
-        ("match true {\n        true => 1,\n        _ => 0\n    }", true),
+        "Red",
+        "Named(\"x\")",
+        "Level(3)",
+        "Wrap(Wrap(Level(3)))",
+        "Red == Red",
+        "Level(1) == Level(1)",
+        "Level(1) == Level(2)",
+        "Named(\"a\") == Named(\"a\")",
+        "Red == Level(1)",
+        "level(Wrap(Wrap(Level(3))))",
+        "match Named(\"z\") {\n        Named(s) => s + \"!\",\n        _ => \"\"\n    }",
+        "match Level(2) {\n        Level(0) => 1,\n        Level(n) => n * 2,\n        _ => 0\n    }",
+        "[Red, Level(1)][1]",
+        "match [Red, Level(4)][1] {\n        Level(n) => n,\n        _ => 0\n    }",
+        "match Wrap(Level(5)) {\n        Wrap(Level(n)) => n,\n        _ => 0\n    }",
+        "match 3 {\n        1 => 10,\n        3 => 30,\n        _ => 0\n    }",
+        "match \"b\" {\n        \"a\" => 1,\n        \"b\" => 2,\n        _ => 0\n    }",
+        "match true {\n        true => 1,\n        _ => 0\n    }",
     ]);
 }
 
 #[test]
 fn control_flow_and_calls() {
     check(&[
-        ("inc(inc(1))", true),
-        ("fact(10)", true),
-        ("fact(25)", true),
-        ("forever(0)", true),
-        ("let mut i = 0\n    while i < 5 {\n        i = i + 1\n    }\n    i", true),
-        ("let mut i = 0\n    while true {\n        i = i + 1\n        if i == 3 {\n            return i * 2\n        }\n    }\n    0", true),
-        ("for x in [1, 2, 3] {\n        if x == 2 {\n            return x * 10\n        }\n    }\n    0", true),
-        ("let x = 1\n    if true {\n        let x = 2\n        x + 1\n    } else {\n        x\n    }", true),
-        ("let mut x = 1\n    if true {\n        x = 2\n    }\n    x", true),
-        ("let mut x = 1\n    if false {\n        x = 2\n    } else {\n        x = 3\n    }\n    x", true),
-        ("let mut x = 0\n    for i in range(3) {\n        let y = i * 2\n        x = x + y\n    }\n    x", true),
-        ("let mut x = 0\n    let mut i = 0\n    while i < 3 {\n        let y = i\n        if y == 1 {\n            x = x + 10\n        }\n        i = i + 1\n    }\n    x", true),
-        ("let mut s = 0\n    for a in [1, 2] {\n        for b in [10, 20] {\n            s = s + a * b\n        }\n    }\n    s", true),
-        ("let x = if true { 1 } else { 2 }\n    x", true),
-        ("let mut x = 1\n    x = x / 0\n    x", true),
-        ("if true {\n        1\n    }\n    2", true),
-        // Loop exits and `Option` run on the VM.
-        ("let mut i = 0\n    while true {\n        i = i + 1\n        if i == 3 {\n            break\n        }\n    }\n    i", false),
-        ("match get([1], 0) {\n        Some(n) => n,\n        None => 0\n    }", false),
+        "inc(inc(1))",
+        "fact(10)",
+        "fact(25)",
+        "forever(0)",
+        "let mut i = 0\n    while i < 5 {\n        i = i + 1\n    }\n    i",
+        "let mut i = 0\n    while true {\n        i = i + 1\n        if i == 3 {\n            return i * 2\n        }\n    }\n    0",
+        "for x in [1, 2, 3] {\n        if x == 2 {\n            return x * 10\n        }\n    }\n    0",
+        "let x = 1\n    if true {\n        let x = 2\n        x + 1\n    } else {\n        x\n    }",
+        "let mut x = 1\n    if true {\n        x = 2\n    }\n    x",
+        "let mut x = 1\n    if false {\n        x = 2\n    } else {\n        x = 3\n    }\n    x",
+        "let mut x = 0\n    for i in range(3) {\n        let y = i * 2\n        x = x + y\n    }\n    x",
+        "let mut x = 0\n    let mut i = 0\n    while i < 3 {\n        let y = i\n        if y == 1 {\n            x = x + 10\n        }\n        i = i + 1\n    }\n    x",
+        "let mut s = 0\n    for a in [1, 2] {\n        for b in [10, 20] {\n            s = s + a * b\n        }\n    }\n    s",
+        "let x = if true { 1 } else { 2 }\n    x",
+        "let mut x = 1\n    x = x / 0\n    x",
+        "if true {\n        1\n    }\n    2",
+        "let mut i = 0\n    while true {\n        i = i + 1\n        if i == 3 {\n            break\n        }\n    }\n    i",
+        "match get([1], 0) {\n        Some(n) => n,\n        None => 0\n    }",
     ]);
 }
 
@@ -342,7 +313,6 @@ fn color(variant: &str, payload: Option<RuntimeValue>) -> RuntimeValue {
 /// Values from the host cross into compiled code and back unchanged.
 #[test]
 fn arguments_cross_the_engine_boundary_unchanged() {
-    let _guard = jit_test_lock();
     let u8_value = RuntimeValue::Int {
         width: flux_value::IntWidth::U8,
         bits: 200,
@@ -377,7 +347,6 @@ fn arguments_cross_the_engine_boundary_unchanged() {
             "x: [Color]",
             RuntimeValue::array(vec![color("Level", Some(int(1))), color("Red", None)]),
         ),
-        // No tagged form: the VM runs these, with the same result.
         (
             "x: Option[Int]",
             RuntimeValue::Option(Some(Box::new(int(1)))),
@@ -387,9 +356,7 @@ fn arguments_cross_the_engine_boundary_unchanged() {
     for (param, value) in &cases {
         let src = format!("{PRELUDE}fn t({param}) {{\n    x\n}}\n");
         let args = std::slice::from_ref(value);
-        flux_jit::reset_host_for_tests();
         let (vm, _) = outcome(&src, args, ExecutionMode::Vm);
-        flux_jit::reset_host_for_tests();
         let (jit, _) = outcome(&src, args, ExecutionMode::Jit);
         if vm.starts_with("compile:") || vm != jit || vm != format!("{value:?}") {
             failures.push(format!("{param} {value:?}\n  vm:  {vm}\n  jit: {jit}"));
@@ -402,6 +369,8 @@ fn arguments_cross_the_engine_boundary_unchanged() {
 fn run_program(path: &std::path::Path, cwd: &std::path::Path, engine: &str) -> String {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_flux"))
         .args(["run", engine, "--no-cache", "--quiet"])
+        // The JIT compiles all code before it first runs.
+        .env("FLUX_JIT_HOT", "1")
         .arg(path)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())

@@ -4,20 +4,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
-
-use flux_cli::pipeline::{compile_with_mode, source_from};
+use flux_cli::pipeline::{self, source_from, CompileFailed, Compiled};
+use flux_diagnostics::SourceFile;
 use flux_runtime::{ExecutionMode, RuntimeValue};
 
-fn jit_test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-}
-
-fn reset_jit() {
-    flux_jit::reset_host_for_tests();
+/// The JIT compiles all code before it first runs.
+fn compile_with_mode(source: SourceFile, mode: ExecutionMode) -> Result<Compiled, CompileFailed> {
+    flux_jit::native::hot_after(1);
+    pipeline::compile_with_mode(source, mode)
 }
 
 fn programs_dir() -> PathBuf {
@@ -36,7 +30,6 @@ fn read_program(relative: &str) -> (String, String) {
 }
 
 fn assert_parity_values(relative: &str, expected: &[(&str, RuntimeValue)]) {
-    reset_jit();
     let (path, contents) = read_program(relative);
     let source = source_from(path, contents);
 
@@ -60,7 +53,6 @@ fn assert_parity_values(relative: &str, expected: &[(&str, RuntimeValue)]) {
 }
 
 fn assert_parity_numbers(relative: &str, expected: &[(&str, f64)]) {
-    reset_jit();
     let (path, contents) = read_program(relative);
     let source = source_from(path, contents);
 
@@ -85,7 +77,6 @@ fn assert_parity_numbers(relative: &str, expected: &[(&str, f64)]) {
 
 #[test]
 fn jit_parity_int_preserving_add() {
-    let _guard = jit_test_lock();
     assert_parity_values(
         "ok/basics/arithmetic.fl",
         &[("sum", RuntimeValue::int_i64(5))],
@@ -94,42 +85,38 @@ fn jit_parity_int_preserving_add() {
 
 #[test]
 fn jit_parity_array_for() {
-    let _guard = jit_test_lock();
     assert_parity_numbers("ok/control_flow/array_for.fl", &[("total", 3.0)]);
 }
 
 #[test]
 fn jit_parity_enum_match() {
-    let _guard = jit_test_lock();
     assert_parity_numbers("ok/types/enum_match.fl", &[("code", 20.0)]);
     let (path, contents) = read_program("ok/types/enum_match.fl");
     let jit = compile_with_mode(source_from(path, contents), ExecutionMode::Jit).unwrap();
     let stats = jit.executor.jit_stats().expect("jit stats");
     // Locals are Cranelift variables, so match bindings compile natively.
     assert!(
-        !stats.fallback_nodes.iter().any(|n| n == "code"),
-        "enum match should be JIT-compiled, fallbacks: {:?}",
-        stats.fallback_nodes
+        stats.compiled.iter().any(|n| n == "code"),
+        "enum match should be JIT-compiled; compiled: {:?}",
+        stats.compiled
     );
 }
 
 #[test]
 fn jit_parity_enum_match_payload() {
-    let _guard = jit_test_lock();
     assert_parity_numbers("ok/types/enum_match_payload.fl", &[("result", 42.0)]);
     let (path, contents) = read_program("ok/types/enum_match_payload.fl");
     let jit = compile_with_mode(source_from(path, contents), ExecutionMode::Jit).unwrap();
     let stats = jit.executor.jit_stats().expect("jit stats");
     assert!(
-        !stats.fallback_nodes.iter().any(|n| n == "result"),
-        "enum payload match should be JIT-compiled, fallbacks: {:?}",
-        stats.fallback_nodes
+        stats.compiled.iter().any(|n| n == "result"),
+        "enum payload match should be JIT-compiled; compiled: {:?}",
+        stats.compiled
     );
 }
 
 #[test]
 fn jit_parity_string_concat() {
-    let _guard = jit_test_lock();
     assert_parity_values(
         "ok/stdlib/string_concat.fl",
         &[("msg", RuntimeValue::string("Hello World"))],
@@ -138,15 +125,13 @@ fn jit_parity_string_concat() {
     let jit = compile_with_mode(source_from(path, contents), ExecutionMode::Jit).unwrap();
     let stats = jit.executor.jit_stats().expect("jit stats");
     assert!(
-        !stats.fallback_nodes.iter().any(|n| n == "msg"),
-        "string concat should be JIT-compiled, fallbacks: {:?}",
-        stats.fallback_nodes
+        stats.compiled.iter().any(|n| n == "msg"),
+        "string concat should be JIT-compiled; compiled: {:?}",
+        stats.compiled
     );
 }
 #[test]
 fn jit_parity_game_score() {
-    let _guard = jit_test_lock();
-    reset_jit();
     let (path, contents) = read_program("demo/game_score.fl");
     let source = source_from(path, contents);
     let mut vm = compile_with_mode(source.clone(), ExecutionMode::Vm).unwrap();
@@ -159,7 +144,6 @@ fn jit_parity_game_score() {
 
 #[test]
 fn jit_parity_basics() {
-    let _guard = jit_test_lock();
     assert_parity_numbers(
         "ok/basics/basics.fl",
         &[("a", 5.0), ("b", 2.0), ("c", 10.0)],
@@ -168,7 +152,6 @@ fn jit_parity_basics() {
 
 #[test]
 fn jit_parity_arithmetic() {
-    let _guard = jit_test_lock();
     assert_parity_numbers(
         "ok/basics/arithmetic.fl",
         &[
@@ -182,7 +165,6 @@ fn jit_parity_arithmetic() {
 
 #[test]
 fn jit_parity_bool_ops() {
-    let _guard = jit_test_lock();
     assert_parity_numbers(
         "ok/basics/bool_ops.fl",
         &[
@@ -196,7 +178,6 @@ fn jit_parity_bool_ops() {
 
 #[test]
 fn jit_parity_if_max() {
-    let _guard = jit_test_lock();
     assert_parity_numbers(
         "ok/control_flow/if_max.fl",
         &[("biggest", 5.0), ("smallest", 2.0)],
@@ -205,32 +186,26 @@ fn jit_parity_if_max() {
 
 #[test]
 fn jit_parity_short_circuit() {
-    let _guard = jit_test_lock();
     assert_parity_numbers("ok/control_flow/short_circuit.fl", &[("ok", 1.0)]);
 }
 
 #[test]
 fn jit_parity_reassign() {
-    let _guard = jit_test_lock();
     assert_parity_numbers("ok/bindings/reassign.fl", &[("b", 11.0), ("a", 10.0)]);
 }
 
 #[test]
 fn jit_parity_watch() {
-    let _guard = jit_test_lock();
     assert_parity_numbers("ok/reactive/watch.fl", &[("side", 10.0)]);
 }
 
 #[test]
 fn jit_parity_fn_call() {
-    let _guard = jit_test_lock();
     assert_parity_numbers("ok/functions/fn_call.fl", &[("b", 6.0)]);
 }
 
 #[test]
 fn jit_parity_dynamic_if_deps() {
-    let _guard = jit_test_lock();
-    reset_jit();
     let src = "let mut flag = true\nlet x = 1\nlet mut y = 100\nlet z = if flag { x } else { y }\n";
     let source = source_from("dynamic.fl", src.to_string());
     let mut vm = compile_with_mode(source.clone(), ExecutionMode::Vm).unwrap();
@@ -248,8 +223,6 @@ fn jit_parity_dynamic_if_deps() {
 
 #[test]
 fn jit_parity_rfn_reactive() {
-    let _guard = jit_test_lock();
-    reset_jit();
     let (path, contents) = read_program("ok/functions/rfn_reactive.fl");
     let source = source_from(path, contents);
 
@@ -268,8 +241,6 @@ fn jit_parity_rfn_reactive() {
 
 #[test]
 fn jit_parity_events() {
-    let _guard = jit_test_lock();
-    reset_jit();
     let (path, contents) = read_program("ok/reactive/events.fl");
     let source = source_from(path, contents);
 
@@ -285,8 +256,6 @@ fn jit_parity_events() {
 
 #[test]
 fn jit_bench_counter_1000_updates() {
-    let _guard = jit_test_lock();
-    reset_jit();
     let src = r#"
 event Click
 let mut count = 0
@@ -322,13 +291,10 @@ on Click { count = count + 1 }
         jit_elapsed.as_secs() < 5,
         "JIT bench too slow: {jit_elapsed:?}"
     );
-    reset_jit();
 }
 
 #[test]
 fn jit_bench_deep_chain_100() {
-    let _guard = jit_test_lock();
-    reset_jit();
     let n = 100;
     let mut src = String::from("let a0 = 1\n");
     for i in 1..n {
@@ -345,8 +311,6 @@ fn jit_bench_deep_chain_100() {
 
 #[test]
 fn jit_bench_stdlib_math_range() {
-    let _guard = jit_test_lock();
-    reset_jit();
     let src = r#"
 import collections
 import math
@@ -363,15 +327,12 @@ let s = sqrt(81.0)
     assert_eq!(jit.executor.get_number("m"), Some(42.0));
     assert_eq!(vm.executor.get_number("s"), Some(9.0));
     assert_eq!(jit.executor.get_number("s"), Some(9.0));
-    reset_jit();
 }
 
 #[test]
 fn jit_parity_locals_reassigned_in_loops_and_branches() {
     // Locals used to be plain SSA values: a loop header never saw the body's
     // reassignment, so `while i < n { i = i + 1 }` hung under the JIT.
-    let _guard = jit_test_lock();
-    reset_jit();
     let src = "\
 fn count(n: Int) -> Int {\n    let mut i = 0\n    while i < n {\n        i = i + 1\n    }\n    i\n}\n\
 fn pick(c: Int) -> Int {\n    let mut x = 1\n    if c > 0 {\n        x = 2\n    }\n    x\n}\n\
@@ -400,7 +361,7 @@ derived all = a + b + c + d + e + f\n";
     let stats = jit.executor.jit_stats().expect("jit stats");
     for f in ["count", "pick", "evens", "grid"] {
         assert!(
-            !stats.fallback_nodes.iter().any(|n| n == f),
+            stats.compiled.iter().any(|n| n == f),
             "`{f}` should be JIT-compiled: {stats:?}"
         );
     }
@@ -408,8 +369,6 @@ derived all = a + b + c + d + e + f\n";
 
 #[test]
 fn jit_runs_a_handler_with_several_values_and_a_watch_prev_natively() {
-    let _guard = jit_test_lock();
-    reset_jit();
     let src = "event Move(dx: Int, dy: Int)\nlet mut x = 0\nlet mut y = 0\nlet mut moves = 0\non Move(dx, dy) {\n    x = x + dx\n    y = y + dy * 2\n}\nwatch x(old) {\n    moves = moves + x - old\n}\nderived t = x * 100 + y\n";
     for mode in [ExecutionMode::Vm, ExecutionMode::Jit] {
         let mut compiled = compile_with_mode(source_from("<move>", src), mode)
@@ -435,12 +394,11 @@ fn jit_runs_a_handler_with_several_values_and_a_watch_prev_natively() {
         if mode == ExecutionMode::Jit {
             let stats = compiled.executor.jit_stats().expect("jit stats");
             assert!(
-                !stats
-                    .fallback_nodes
+                ["on Move", "watch"]
                     .iter()
-                    .any(|n| n.starts_with("__on") || n.starts_with("__watch")),
-                "handler and watch should be compiled, fallbacks: {:?}",
-                stats.fallback_nodes
+                    .all(|n| stats.compiled.iter().any(|c| c == n)),
+                "handler and watch should be compiled; compiled: {:?}",
+                stats.compiled
             );
         }
     }
@@ -450,8 +408,6 @@ fn jit_runs_a_handler_with_several_values_and_a_watch_prev_natively() {
 fn jit_parity_call_does_not_clobber_handler_param() {
     // Calls pass arguments through shared slots; the handler's own parameter
     // must survive a call made before it is read.
-    let _guard = jit_test_lock();
-    reset_jit();
     let src = "fn sq(v: Int) -> Int { v * v }\nevent Add(x: Int)\nlet mut total = 0\non Add(x) {\n    total = sq(3) + x\n}\nderived t = total\n";
     for mode in [ExecutionMode::Vm, ExecutionMode::Jit] {
         let mut compiled = compile_with_mode(source_from("<param>", src), mode)
@@ -471,8 +427,6 @@ fn jit_parity_call_does_not_clobber_handler_param() {
 fn jit_parity_calls_recursion_and_early_return() {
     // `return` used to fall through to the next statement under the JIT, and
     // a call between JIT functions overwrote the caller's parameters.
-    let _guard = jit_test_lock();
-    reset_jit();
     let src = "\
 fn sign(x: Int) -> Int {\n    if x > 0 {\n        return 1\n    }\n    if x < 0 {\n        return -1\n    }\n    0\n}\n\
 fn sq(v: Int) -> Int { v * v }\n\
@@ -501,18 +455,15 @@ derived all = a + b + c + d + e + f\n";
     let stats = jit.executor.jit_stats().expect("jit stats");
     for f in ["sign", "after_call", "fib", "first_square_over"] {
         assert!(
-            !stats.fallback_nodes.iter().any(|n| n == f),
+            stats.compiled.iter().any(|n| n == f),
             "`{f}` should be JIT-compiled: {stats:?}"
         );
     }
 }
 
 #[test]
-fn jit_parity_values_without_a_tagged_form_run_on_the_vm() {
-    // Structs, `Option`, and `Result` have no tagged form; compiled code used
-    // to receive them as `()` and return `()` (e.g. `pass(Some(3))`).
-    let _guard = jit_test_lock();
-    reset_jit();
+fn jit_parity_structs_options_and_results_cross_the_boundary() {
+    // An earlier JIT received them as `()` and returned `()` (e.g. `pass(Some(3))`).
     let src = "import option { Some, None }\nimport result { Ok, Err }\nimport collections { len }\n\
 struct P { x: Int }\nenum Box { Full(P), Empty }\n\
 fn pass(o: Option[Int]) -> Option[Int] { o }\n\
@@ -524,7 +475,7 @@ fn keep(b: Box) -> Box { b }\n\
 event Put(p: P)\nlet mut last = P { x: 0 }\non Put(p) {\n    last = p\n}\n\
 let mut maybe = Some(5)\nderived same = maybe\n\
 let r1 = pass(Some(3))\nlet r2 = passr(Err(\"bad\"))\nlet r3 = passp(P { x: 7 })\nlet r4 = pick(1, Some(1), None)\nlet r5 = count([Some(1), None])\nlet r6 = keep(Full(P { x: 2 }))\n";
-    let source = source_from("<untagged>", src);
+    let source = source_from("<values>", src);
     let mut vm = compile_with_mode(source.clone(), ExecutionMode::Vm)
         .unwrap_or_else(|e| panic!("VM compile failed: {:?}", e.diagnostics.errors));
     let mut jit = compile_with_mode(source, ExecutionMode::Jit)
@@ -546,8 +497,6 @@ let r1 = pass(Some(3))\nlet r2 = passr(Err(\"bad\"))\nlet r3 = passp(P { x: 7 })
 fn jit_parity_events_emitted_from_a_function_are_handled() {
     // A compiled `emit` only queued the event, and only handlers drained the
     // queue: `emit` from a JIT-compiled function was silently lost.
-    let _guard = jit_test_lock();
-    reset_jit();
     let src = "event Tick(n: Int)\nlet mut base = 0\non Tick(n) {\n    base = base + n\n}\nfn pump() -> Int {\n    let mut i = 0\n    while i < 3 {\n        emit Tick(i + 1)\n        i = i + 1\n    }\n    0\n}\n";
     for mode in [ExecutionMode::Vm, ExecutionMode::Jit] {
         let mut compiled = compile_with_mode(source_from("<emit-fn>", src), mode)
@@ -563,8 +512,6 @@ fn jit_parity_events_emitted_from_a_function_are_handled() {
 
 #[test]
 fn jit_parity_handler_assignments_inside_control_flow_apply() {
-    let _guard = jit_test_lock();
-    reset_jit();
     let src = "event Tick(n: Int)\nlet mut base = 0\nlet mut big = 0\nlet mut odd = 0\non Tick(n) {\n    base = base + n\n    if n > 1 {\n        big = big + 1\n    } else {\n        odd = odd + 10\n    }\n    let mut i = 0\n    while i < n {\n        odd = odd + 1\n        i = i + 1\n    }\n}\n";
     for mode in [ExecutionMode::Vm, ExecutionMode::Jit] {
         let mut compiled = compile_with_mode(source_from("<handler-if>", src), mode)
@@ -584,11 +531,8 @@ fn jit_parity_handler_assignments_inside_control_flow_apply() {
 
 #[test]
 fn jit_parity_handler_assignment_inside_if_applies() {
-    // Only top-level assignments of a compiled handler were written back, so
-    // `if c { x = … }` in a JIT handler was lost. Such a handler now runs on
-    // the VM, with the reason in the stats.
-    let _guard = jit_test_lock();
-    reset_jit();
+    // An earlier JIT wrote back only the top-level assignments of a handler,
+    // so `if c { x = … }` was lost.
     let src = "event Tick(n: Int)\nlet mut big = 0\non Tick(n) {\n    if n > 1 {\n        big = big + 1\n    }\n}\n";
     for mode in [ExecutionMode::Vm, ExecutionMode::Jit] {
         let mut compiled = compile_with_mode(source_from("<handler-if>", src), mode)
@@ -597,10 +541,7 @@ fn jit_parity_handler_assignment_inside_if_applies() {
             compiled.executor.emit("Tick", RuntimeValue::int_i64(n));
         }
         if let Some(stats) = compiled.executor.jit_stats() {
-            assert!(
-                stats.reasons.contains_key("conditional_source_assignment"),
-                "{stats:?}"
-            );
+            assert_eq!(stats.compiled, ["on Tick"]);
         }
         assert_eq!(
             compiled.executor.get_value("big"),
@@ -613,11 +554,7 @@ fn jit_parity_handler_assignment_inside_if_applies() {
 #[test]
 fn jit_parity_structs_and_struct_variant_fields() {
     // Code that builds, reads, passes, returns, compares, or matches structs
-    // (including struct-variant patterns) runs on the VM under `--jit`.
-    // Compiling it through the tagged heap was measured slower than the VM
-    // (see PERFORMANCE.md). Values must match either way.
-    let _guard = jit_test_lock();
-    reset_jit();
+    // (including struct-variant patterns).
     let src = "import option { Some, None }\n\
         struct Point {\n    x: Int,\n    y: Int\n}\n\
         struct Tagged {\n    name: String,\n    p: Point,\n    xs: [Int]\n}\n\

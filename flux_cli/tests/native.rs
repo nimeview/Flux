@@ -47,7 +47,7 @@ fn same(src: &str, every: &[u64]) -> (String, Vec<String>) {
                 "every {n}th check fails, hot after {hot}, in\n{src}"
             );
         }
-        names.extend(jit.jit_stats().into_iter().flat_map(|s| s.native));
+        names.extend(jit.jit_stats().into_iter().flat_map(|s| s.compiled));
     }
     (vm, names)
 }
@@ -247,22 +247,264 @@ fn top() -> [Int] {\n    let a = held(1)\n    let b = now()\n    emit Ping\n    
     for (n, hot) in EVERY.into_iter().zip([1, 1, 1, 1, 2, 2, 1, 2]) {
         let mut jit = compiling(src, n, hot);
         assert_eq!(top(&mut jit), vm, "every {n}th check fails");
-        assert!(jit.jit_stats().unwrap().native.contains(&"count".into()));
+        assert!(jit.jit_stats().unwrap().compiled.contains(&"count".into()));
     }
 }
 
 #[test]
 fn a_function_guessed_wrong_ends_on_the_vm() {
-    // From the code alone, `m[i]` looks like an array's element.
-    let src = "fn pick(m: Map[Int, Int], i: Int) -> Int {\n    let mut s = 0\n    let mut k = 0\n    while k < 2 {\n        s += m[i]\n        k += 1\n    }\n    s\n}\n\
-fn all(m: Map[Int, Int], n: Int) -> Int {\n    let mut s = 0\n    let mut i = 0\n    while i < n {\n        s += pick(m, i % 3)\n        i += 1\n    }\n    s\n}\n\
-fn top() -> Int {\n    let mut m: Map[Int, Int] = Map::new()\n    m[0] = 1\n    m[1] = 20\n    m[2] = 300\n    all(m, 30000)\n}\n";
+    // From the code alone, `m[i]` looks like an array's element, and a field
+    // of that is not left to the VM one instruction at a time.
+    let src = "struct P { x: Int }\nfn pick(m: Map[Int, P], i: Int) -> Int {\n    let mut s = 0\n    let mut k = 0\n    while k < 2 {\n        s += m[i].x\n        k += 1\n    }\n    s\n}\n\
+fn all(m: Map[Int, P], n: Int) -> Int {\n    let mut s = 0\n    let mut i = 0\n    while i < n {\n        s += pick(m, i % 3)\n        i += 1\n    }\n    s\n}\n\
+fn top() -> Int {\n    let mut m: Map[Int, P] = Map::new()\n    m[0] = P { x: 1 }\n    m[1] = P { x: 20 }\n    m[2] = P { x: 300 }\n    all(m, 30000)\n}\n";
     assert_eq!(run(src, &["pick", "all"]), "6420000");
     let mut jit = executor(src, ExecutionMode::Jit);
     top(&mut jit);
     let returns = jit.jit_stats().unwrap().returns;
     // Each of the two gives up after 1000.
     assert!((1000..2100).contains(&returns), "{returns} returns");
+}
+
+/// Like [`run`], for a program whose `top` changes its state.
+fn run_once(src: &str) -> String {
+    let vm = top(&mut executor(src, ExecutionMode::Vm));
+    for (n, hot) in EVERY.into_iter().zip([1, 1, 2, 1, 3, 1, 1, 5]) {
+        let result = top(&mut compiling(src, n, hot));
+        assert_eq!(result, vm, "every {n}th check fails, hot after {hot}");
+    }
+    vm
+}
+
+#[test]
+fn enums_are_built_and_taken_apart() {
+    let src = r#"
+struct Q { x: Int, y: Int }
+enum Tree { Leaf, Node { l: Tree, r: Tree } }
+enum E { One(Q), Two { y: Int, x: Int }, Many { a: Int, x: [Int], z: Float }, Name(String), No }
+fn make(n: Int) -> Tree { if n == 0 { Leaf } else { Node { l: make(n - 1), r: make(n - 1) } } }
+fn count(t: Tree) -> Int { match t { Leaf => 1, Node { l, r } => count(l) + count(r) + 1 } }
+fn left(t: Tree) -> Int {
+    let mut at = t
+    let mut n = 0
+    let mut go = true
+    while go {
+        match at {
+            Leaf => { go = false }
+            Node { l, r } => { at = l
+                n += 1 }
+        }
+    }
+    n
+}
+fn pick(i: Int) -> E {
+    if i % 5 == 0 { One(Q { x: i, y: 2 }) }
+    else if i % 5 == 1 { Two { y: 1, x: i } }
+    else if i % 5 == 2 { Many { a: 1, x: [i, 4], z: 0.5 } }
+    else if i % 5 == 3 { Name("n{i}") }
+    else { No }
+}
+fn value(e: E) -> Int {
+    match e { One { x, y } => x + y, Two { x, y } => x * 10 + y, Many { a, x, z } => x[0] + a, Name(s) => s.len(), No => 0 }
+}
+fn half(n: Int) -> Option[Int] { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn quarter(n: Int) -> Option[Int] { Some(half(half(n)?)? + 1) }
+fn check(n: Int) -> Result[Int, String] { if n < 9 { Ok(n) } else { Err("large {n}") } }
+fn sum(n: Int) -> Result[Int, String] {
+    let mut s = 0
+    let mut i = 0
+    while i < n {
+        s += check(i)?
+        match quarter(i) { Some(v) => { s += v * 100 }, None => { s += 1000 } }
+        i += 1
+    }
+    Ok(s)
+}
+fn values(n: Int) -> [Int] {
+    let mut out: [Int] = []
+    let mut kept = No
+    let mut i = 0
+    while i < n {
+        let e = pick(i)
+        out.push(value(e) + value(kept))
+        kept = e
+        i += 1
+    }
+    out
+}
+fn top() -> (Int, Int, [Int], Result[Int, String], Result[Int, String]) {
+    let t = make(6)
+    let out = (count(t), left(t), values(11), sum(9), sum(12))
+    out
+}
+"#;
+    let result = run(
+        src,
+        &["make", "count", "left", "value", "values", "quarter", "sum"],
+    );
+    assert_eq!(
+        result,
+        "(127, 6, [2, 13, 14, 5, 2, 7, 68, 69, 10, 2, 12], Ok(6636), Err(\"large 9\"))"
+    );
+}
+
+#[test]
+fn strings_maps_closures_and_the_library() {
+    let src = r#"
+fn words(n: Int) -> [String] {
+    let mut out: [String] = []
+    let mut i = 0
+    while i < n {
+        let mut w = "w"
+        w += "{i % 3}"
+        out.push(w + "!")
+        i += 1
+    }
+    out
+}
+fn tally(all: [String]) -> Map[String, Int] {
+    let mut m: Map[String, Int] = Map::new()
+    for w in all { m[w] = m.get_or(w, 0) + 1 }
+    m
+}
+fn longest(all: [String]) -> String {
+    let mut best = ""
+    for w in all { if w.len() > best.len() || w > best { best = w } }
+    best
+}
+fn apply(fs: [fn(Int) -> Int], n: Int) -> Int {
+    let mut s = 0
+    let mut i = 0
+    while i < n {
+        let by = i
+        let add = |x| x + by
+        s += fs[i % 2](i) + add(1) + [i, 2].map(|x| x * by).len()
+        i += 1
+    }
+    s
+}
+fn total(m: Map[String, Int]) -> Int {
+    let mut s = 0
+    for (k, v) in m { s = s * 10 + v + k.len() }
+    s + m.len()
+}
+fn top() -> ([String], Map[String, Int], String, Int, Int) {
+    let all = words(7)
+    let m = tally(all)
+    let out = (all, m, longest(all), apply([|x| x * 2, |x| x - 1], 6), total(m))
+    out
+}
+"#;
+    let result = run(src, &["words", "tally", "longest", "apply", "total"]);
+    assert!(result.contains("\"w2!\", "), "{result}");
+}
+
+#[test]
+fn a_failure_of_what_the_vm_does_for_compiled_code() {
+    for (change, error) in [
+        ("s += m[\"no\"]", "key"),
+        ("s += inner(i - 2)", "division by zero"),
+        ("s += [i - 2].map(|x| 6 / x)[0]", "division by zero"),
+        ("s += f(i - 2)", "division by zero"),
+        ("s += (i * 200) as UInt8 as Int", "out of range"),
+    ] {
+        let src = format!(
+            "fn inner(n: Int) -> Int {{ 6 / n }}\n\
+fn work(m: Map[String, Int], f: fn(Int) -> Int) -> Int {{\n    let mut s = 0\n    let mut i = 0\n    while i < 5 {{\n        let t = \"{{i}}\"\n        {change}\n        i += 1\n    }}\n    s\n}}\n\
+fn top() -> Int {{\n    let mut m: Map[String, Int] = Map::new()\n    m[\"a\"] = 1\n    work(m, |x| 6 / x)\n}}\n"
+        );
+        let result = run(&src, &["work"]);
+        assert!(result.contains(error), "{change}: {result}");
+        assert_eq!(result.matches("at work").count(), 1, "{result}");
+    }
+}
+
+#[test]
+fn reactive_code_with_loops() {
+    let src = r#"import collections { push }
+event Add(n: Int)
+event Go(n: Int)
+event Ping
+let mut log: [Int] = []
+let mut sum = 0
+let mut heard = 0
+derived double = sum * 2
+derived triangle = up_to(sum)
+fn up_to(n: Int) -> Int {
+    let mut s = 0
+    let mut i = 0
+    while i <= n { s += i
+        i += 1 }
+    s
+}
+live fn Probe(id: Int) {
+    pub let mut n = id
+    pub derived m = n * 2 + sum
+    pub act fn bump(by: Int) -> Int {
+        let mut i = 0
+        while i < by { n += m
+            i += 1 }
+        n
+    }
+    on Ping { for x in [1, 2] { heard += n * x } }
+}
+on Add(n) {
+    let mut i = 0
+    while i < n { sum += 1
+        i += 1 }
+}
+on Go(n) {
+    let p = Probe(1)
+    let mut i = 0
+    while i < n {
+        emit Add(i)
+        log = push(log, double + triangle)
+        log[0] += p.bump(2)
+        emit Ping
+        i += 1
+    }
+}
+watch double(old) {
+    let mut i = 0
+    while i < 3 { log = push(log, old + i)
+        i += 1 }
+}
+act fn top() -> [Int] {
+    log = [0]
+    emit Go(5)
+    let q = Probe(2)
+    emit Ping
+    log = push(log, heard)
+    log
+}
+"#;
+    let result = run_once(src);
+    assert!(result.starts_with('['), "{result}");
+}
+
+#[test]
+fn an_error_in_a_handler_a_compiled_loop_starts() {
+    let src = r#"
+event Add(n: Int)
+let mut sum = 0
+on Add(n) {
+    let mut i = 0
+    while i < 3 { sum += 6 / (n - i)
+        i += 1 }
+}
+act fn send(n: Int) {
+    let mut i = n
+    while i > 0 { emit Add(i)
+        i -= 1 }
+}
+act fn top() -> Int {
+    send(4)
+    sum
+}
+"#;
+    let result = run_once(src);
+    assert!(result.contains("division by zero"), "{result}");
+    assert_eq!(result.matches("at on Add").count(), 1, "{result}");
 }
 
 #[test]
@@ -275,7 +517,7 @@ fn top() -> (Int, Int, Int) {\n    let out = (cold(1), once(5000), twice(5000))\
     let mut jit = executor(src, ExecutionMode::Jit);
     assert_eq!(top(&mut jit), top(&mut executor(src, ExecutionMode::Vm)));
     let stats = jit.jit_stats().unwrap();
-    assert_eq!(stats.native, ["often", "once", "twice"]);
+    assert_eq!(stats.compiled, ["often", "once", "twice"]);
     assert_eq!(stats.returns, 0);
 }
 

@@ -1,7 +1,6 @@
-//! Language-level numeric semantics shared by the VM and the JIT slow path.
-//!
-//! Both engines call into this module for every case outside the JIT's
-//! `Int64`/`Float64` fast path, so they cannot disagree on edge cases:
+//! Language-level numeric semantics of the VM and the library. Compiled code
+//! does only `Int64` and `Float64` operations that succeed itself, and leaves
+//! every other case to the VM, so they cannot disagree on edge cases:
 //!
 //! - Integer `+ - * / %` compute exactly and fail with [`ArithError::Overflow`]
 //!   when the result does not fit the promoted width ([`promote_int`]).
@@ -18,7 +17,7 @@ use crate::ops::{float_from_f64, float_to_f64, int_to_i64};
 use crate::width::{FloatWidth, IntWidth};
 use crate::{Fields, Payload, Value};
 
-/// Binary arithmetic operator. The discriminant is part of the JIT host ABI.
+/// Binary arithmetic operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum NumOp {
@@ -29,21 +28,7 @@ pub enum NumOp {
     Rem = 4,
 }
 
-impl NumOp {
-    pub fn from_code(code: u64) -> Option<Self> {
-        Some(match code {
-            0 => Self::Add,
-            1 => Self::Sub,
-            2 => Self::Mul,
-            3 => Self::Div,
-            4 => Self::Rem,
-            _ => return None,
-        })
-    }
-}
-
 /// A language-level runtime error raised by arithmetic or casts.
-/// The discriminant is carried in JIT error values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ArithError {
@@ -85,28 +70,6 @@ pub enum ArithError {
 }
 
 impl ArithError {
-    pub fn from_code(code: u64) -> Self {
-        match code {
-            1 => Self::DivByZero,
-            2 => Self::Overflow,
-            3 => Self::CastOutOfRange,
-            4 => Self::InvalidCast,
-            6 => Self::AllocationLimit,
-            7 => Self::AssertionFailed,
-            8 => Self::CallDepthExceeded,
-            9 => Self::Internal,
-            10 => Self::IndexOutOfBounds,
-            11 => Self::KeyNotFound,
-            12 => Self::Exit,
-            13 => Self::BadExitStatus,
-            14 => Self::ReactiveCycle,
-            15 => Self::ReadBeforeInit,
-            16 => Self::InstanceHoldsItself,
-            17 => Self::HostFailed,
-            _ => Self::InvalidOperands,
-        }
-    }
-
     pub fn message(self) -> &'static str {
         match self {
             Self::DivByZero => "integer division by zero",

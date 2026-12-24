@@ -55,21 +55,13 @@ pub fn print_runtime_with(executor: &Executor, verbose: bool) {
 #[cfg(feature = "jit")]
 pub fn print_jit_stats(stats: &flux_runtime::JitStats) {
     eprintln!("--- JIT stats ---");
-    if !stats.native.is_empty() {
-        eprintln!("compiled from bytecode: {}", stats.native.join(", "));
-        eprintln!("returns to the VM: {}", stats.returns);
-    }
-    eprintln!("compiled: {}", stats.compiled);
-    eprintln!("vm_fallback: {}", stats.fallback);
-    if !stats.reasons.is_empty() {
-        eprintln!("fallback reasons:");
-        for (reason, count) in &stats.reasons {
-            eprintln!("  {reason}: {count}");
-        }
-    }
-    if !stats.fallback_nodes.is_empty() {
-        eprintln!("fallback nodes: {}", stats.fallback_nodes.join(", "));
-    }
+    let compiled = if stats.compiled.is_empty() {
+        "nothing was hot enough".to_string()
+    } else {
+        stats.compiled.join(", ")
+    };
+    eprintln!("compiled: {compiled}");
+    eprintln!("returns to the VM: {}", stats.returns);
 }
 
 #[cfg(not(feature = "jit"))]

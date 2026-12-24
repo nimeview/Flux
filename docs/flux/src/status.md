@@ -19,7 +19,7 @@ These change only by a deliberate decision, recorded in the changelog:
 
 These may change or disappear, with no compatibility promise:
 
-- **`--jit`**, the Cranelift backend. It gives the same results as the VM, and falls back to the VM for what it cannot compile. It is much faster in numeric loops and recursion. It does not compile structs, maps, `Option`, `Result`, closures, or functions that print. Event handlers and watches whose bodies have no loop run on the VM; copying values into compiled slots and back costs more than their code. Eligible bodies with a `while` or `for` loop still run compiled. `flux run --jit --verbose` shows what fell back and why.
+- **`--jit`**, the Cranelift backend. It gives the same results as the VM. Code that has run for long is compiled to machine code, also from the middle of a loop; what would not gain stays on the VM. It is several times faster in numeric loops, recursion, arrays, and structs, less so with enums, and no faster in string and map work. `flux run --jit --verbose` shows what was compiled and how often it went back to the VM.
 - **`flux wasm`**, a stub that always fails and writes nothing.
 - **`flux migrate`**, which rewrites older forms to the current syntax (see [Tools](./tools.md#flux-migrate)).
 

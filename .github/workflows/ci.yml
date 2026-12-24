@@ -107,10 +107,10 @@ jobs:
           restore-keys: ${{ matrix.os }}-cargo-jit-
 
       - name: flux_jit unit tests
-        run: cargo test -p flux_jit --locked --no-fail-fast -- --test-threads=1
+        run: cargo test -p flux_jit --locked --no-fail-fast
 
       - name: JIT parity tests
-        run: cargo test -p flux_cli --locked --test jit --test numeric_contract --no-fail-fast -- --test-threads=1
+        run: cargo test -p flux_cli --locked --test jit --test native --test parity --test numeric_contract --no-fail-fast
 
   clippy:
     name: Clippy

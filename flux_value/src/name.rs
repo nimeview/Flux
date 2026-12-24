@@ -16,6 +16,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Copy)]
 pub struct Name(&'static String);
 
+impl Name {
+    /// What tells this name from every other: where it is kept.
+    pub fn address(self) -> usize {
+        std::ptr::from_ref(self.0) as usize
+    }
+}
+
 impl From<&str> for Name {
     fn from(name: &str) -> Self {
         static NAMES: LazyLock<Mutex<HashMap<&'static str, Name>>> = LazyLock::new(Mutex::default);

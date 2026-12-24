@@ -1,41 +1,36 @@
-//! Heap lifetime under repeated JIT work: values that are no longer reachable
-//! must not keep accumulating in the process-wide tagged-value pools, and
-//! reclaiming them must not change results or disturb other executors.
+//! Values under repeated compiled work: what is no longer reachable must be
+//! released, and executors must not disturb each other.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
 use std::thread;
 
 use flux_cli::pipeline::{compile_with_mode, source_from};
 use flux_runtime::{ExecutionMode, Executor, RuntimeValue};
-use flux_value::{heap_stats, HeapStats};
-
-/// Heap counts are process-wide; tests in this binary must not overlap.
-static HEAP_LOCK: Mutex<()> = Mutex::new(());
-
-fn heap_lock() -> MutexGuard<'static, ()> {
-    HEAP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 // Each tick allocates an array, an enum, and a new distinct string
 // (`trail` grows by one character), all unreachable after the next tick.
+// `kept` stays, and each tick hands it around.
 const PROGRAM: &str = "\
-enum Shape { Circle(Int), Empty }
+enum Shape { Circle(Int), Of([Int]), Empty }
 event Tick(n: Int)
 let mut total = 0
 let mut trail = \"\"
-fn area(s: Shape) -> Int { match s { Circle(r) => r * r, Empty => 0 } }
+let mut kept = [1, 2, 3]
+fn area(s: Shape) -> Int { match s { Circle(r) => r * r, Of(xs) => xs[0], Empty => 0 } }
 fn sum(xs: [Int]) -> Int {
   let mut acc = 0
   for x in xs { acc = acc + x }
   acc
 }
 on Tick(n) {
-  total = sum([n, n + 1, n + 2]) + area(Circle(n))
+  let same = kept
+  total = sum([n, n + 1, n + 2]) + area(Circle(n)) + sum(same) + area(Of(same)) - 7
   trail = trail + \"x\"
 }
 ";
 
 fn executor(mode: ExecutionMode) -> Executor {
+    flux_jit::native::hot_after(1);
     compile_with_mode(source_from("heap.fl", PROGRAM), mode)
         .unwrap_or_else(|f| panic!("{:?}", f.diagnostics.errors))
         .executor
@@ -54,25 +49,27 @@ fn expected_total(n: i64) -> RuntimeValue {
     RuntimeValue::int_i64(3 * n + 3 + n * n)
 }
 
+/// How many values hold the array `kept` is.
+fn holders(executor: &Executor) -> usize {
+    match executor.get_value("kept") {
+        Some(RuntimeValue::Array(items)) => Arc::strong_count(&items) - 1,
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
-fn jit_heap_stays_bounded_over_repeated_events() {
-    let _lock = heap_lock();
+fn compiled_code_releases_what_it_held() {
     let mut jit = executor(ExecutionMode::Jit);
-    for n in 0..100 {
+    tick(&mut jit, 0);
+    let before = holders(&jit);
+    for n in 1..2100 {
         tick(&mut jit, n);
     }
-    let warm = heap_stats();
-    for n in 100..2100 {
-        tick(&mut jit, n);
+    assert_eq!(holders(&jit), before);
+    let compiled = jit.jit_stats().unwrap().compiled;
+    for name in ["on Tick", "sum", "area"] {
+        assert!(compiled.iter().any(|c| c == name), "{compiled:?}");
     }
-    let after = heap_stats();
-    // Measured before reclamation: +2000 arrays, +2000 enums over these ticks.
-    assert_eq!(after.arrays, warm.arrays, "warm={warm:?} after={after:?}");
-    assert_eq!(after.enums, warm.enums, "warm={warm:?} after={after:?}");
-    assert!(
-        after.strings <= warm.strings,
-        "a distinct string per tick must not accumulate: warm={warm:?} after={after:?}"
-    );
     assert_eq!(jit.get_value("total"), Some(expected_total(2099)));
     assert_eq!(
         jit.get_value("trail"),
@@ -81,8 +78,7 @@ fn jit_heap_stays_bounded_over_repeated_events() {
 }
 
 #[test]
-fn reclamation_keeps_jit_results_identical_to_vm() {
-    let _lock = heap_lock();
+fn values_are_identical_to_the_vm() {
     let mut vm = executor(ExecutionMode::Vm);
     let mut jit = executor(ExecutionMode::Jit);
     for n in [0, 1, 7, -3, 40] {
@@ -95,8 +91,6 @@ fn reclamation_keeps_jit_results_identical_to_vm() {
 
 #[test]
 fn concurrent_jit_executors_do_not_disturb_each_other() {
-    let _lock = heap_lock();
-    let before = heap_stats();
     thread::scope(|scope| {
         for worker in 0..4i64 {
             scope.spawn(move || {
@@ -113,16 +107,4 @@ fn concurrent_jit_executors_do_not_disturb_each_other() {
             });
         }
     });
-    let after = heap_stats();
-    assert_eq!(
-        HeapStats {
-            strings: 0,
-            ..after
-        },
-        HeapStats {
-            strings: 0,
-            ..before
-        },
-        "arrays/enums left behind: before={before:?} after={after:?}"
-    );
 }

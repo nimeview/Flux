@@ -690,7 +690,6 @@ dependencies = [
 name = "flux_jit"
 version = "0.5.0"
 dependencies = [
- "bincode",
  "cranelift",
  "cranelift-jit",
  "cranelift-module",
@@ -700,11 +699,9 @@ dependencies = [
  "flux_hir",
  "flux_ir",
  "flux_runtime",
- "flux_std",
  "flux_syntax",
  "flux_types",
  "flux_value",
- "sha2",
 ]
 
 [[package]]

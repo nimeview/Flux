@@ -1,12 +1,8 @@
-mod backend;
 mod error;
 mod exec;
 mod graph;
 mod vm;
 
-#[cfg(feature = "jit")]
-pub use backend::JitBackend;
-pub use backend::{EvalContext, ExecBackend, JitResult, VmBackend};
 pub use error::{ExecutorError, RuntimeError};
 pub use exec::{EventSender, Executor, Host, HostFn};
 pub use flux_ir::{EffectMeta, EffectTrigger, HandlerKind};
@@ -22,7 +18,7 @@ pub enum ExecutionMode {
     /// The bytecode VM (default, always available).
     #[default]
     Vm,
-    /// Cranelift JIT — numeric derived-nodes and pure functions are
-    /// compiled to native code; strings/arrays/loops fall back to VM.
+    /// The VM, which compiles the code that turns out hot to machine code
+    /// (without the `jit` feature, just the VM).
     Jit,
 }

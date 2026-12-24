@@ -64,7 +64,7 @@ impl Executor {
     }
 
     /// Keeps what `callback` ran on for the next one.
-    fn done_with(&mut self, callback: Callback<'_>) {
+    pub(super) fn done_with(&mut self, callback: Callback<'_>) {
         if let Some((_, stack)) = callback.flat {
             self.keep_flat_stack(stack);
         }
@@ -303,24 +303,6 @@ impl Executor {
     }
 
     fn run_user_fn(&mut self, name: &str, func: &Function, args: &[RuntimeValue]) -> RuntimeValue {
-        // Compiled code does not report what it reads, and a derived value being
-        // tracked depends on the reads of what it calls.
-        // While some value is stale, compiled code could read its old slot.
-        let reads_graph = self.reactive_stale() && self.graph_readers.contains(name);
-        // A component's code reads the receiver's members, which compiled
-        // code does not know.
-        let first = self.compiled.has(func.index);
-        if !first && !self.vm_only && !self.is_tracking() && !reads_graph && self.receiver.is_none()
-        {
-            match self
-                .backend
-                .try_call_fn(name, args, &self.graph, self.call_depth)
-            {
-                Some(Ok(result)) => return result,
-                Some(Err(_)) => self.replay_on_vm(),
-                None => {}
-            }
-        }
         if let Some(param) = func.params.get(args.len()) {
             self.unbound(param);
             self.push_trace_frame(display_fn_name(name), None);

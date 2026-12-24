@@ -105,27 +105,6 @@ builtin_fns![
     "Err",
 ];
 
-/// Pure intrinsics eligible for JIT libcalls (no I/O, no HOF).
-pub const PURE_INTRINSICS: &[&str] = &[
-    "len",
-    "range",
-    "abs",
-    "min",
-    "max",
-    "clamp",
-    "sqrt",
-    "floor",
-    "ceil",
-    "pow",
-    "str_len",
-    "str_contains",
-    "str_starts_with",
-    "str_ends_with",
-    "str_to_lower",
-    "str_to_upper",
-    "to_string",
-];
-
 /// Builtin calls with side effects (I/O, printing) — forbidden in derived expressions.
 pub const SIDE_EFFECT_BUILTINS: &[&str] = &[
     "print",

@@ -253,8 +253,7 @@ impl Executor {
         }
     }
 
-    /// Runs `on` handler `idx` with `values`; with a receiver, always on the
-    /// VM. Returns `false` after a runtime error.
+    /// Runs `on` handler `idx` with `values`. Returns `false` after a runtime error.
     #[inline]
     pub(super) fn run_handler(
         &mut self,
@@ -268,19 +267,15 @@ impl Executor {
         let named = params.len().min(values.len());
         let missing = params.get(named).cloned();
         let values = &values[..named];
-        if receiver.is_some() || !self.try_run_jit_on(idx, values) {
-            let body = self.flat.bodies().handlers + idx;
-            match missing {
-                Some(param) => self.unbound(&param),
-                None => self.with_receiver(receiver, |this| {
-                    this.run_flat(body, values);
-                }),
-            }
-            if self.trap.is_some() {
-                self.push_trace_frame(format!("on {}", event_shown(event)), None);
-            }
+        let body = self.flat.bodies().handlers + idx;
+        match missing {
+            Some(param) => self.unbound(&param),
+            None => self.with_receiver(receiver, |this| {
+                this.run_flat(body, values);
+            }),
         }
         if self.trap.is_some() {
+            self.push_trace_frame(format!("on {}", event_shown(event)), None);
             self.set_trap_context(&format!("`on {}`", event_shown(event)), None);
             return false;
         }
@@ -606,7 +601,7 @@ fn replace_handles(value: &RuntimeValue) -> RuntimeValue {
 /// An event's name as the source wrote it: without a module's or a
 /// component's prefix.
 #[cold]
-fn event_shown(event: &str) -> String {
+pub(super) fn event_shown(event: &str) -> String {
     let shown = flux_value::type_display_name(event);
     shown.rsplit("__").next().unwrap_or(shown).to_string()
 }

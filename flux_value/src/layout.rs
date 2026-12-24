@@ -5,7 +5,7 @@
 //! C would lay them out. Rust does not promise the insides of `Arc` and
 //! `Vec`, so those offsets are found by looking at real ones.
 
-use crate::{Fields, FloatWidth, IntWidth, Name, Names, StructValue, Value};
+use crate::{EnumValue, Fields, FloatWidth, IntWidth, Name, Names, Payload, StructValue, Value};
 use std::mem::offset_of;
 use std::sync::Arc;
 
@@ -36,6 +36,22 @@ pub struct Layout {
     /// Up to [`INSIDE`] fields are there; of more, their address is there.
     pub inside: i32,
     pub outside: i32,
+    /// The first byte of an enum, and of the variants of `Option` and
+    /// `Result`. Those three hold a box, or for `None` a null pointer;
+    /// everything else that owns something is counted (see [`HOLDERS`]).
+    pub enumeration: u8,
+    pub option: u8,
+    pub ok: u8,
+    pub err: u8,
+    /// From the pointer of an enum: its variant's name ([`Name::address`]),
+    /// the byte that tells what it carries, and for [`Self::carries_fields`]
+    /// what the three above are for a struct.
+    pub variant: i32,
+    pub carries: i32,
+    pub carries_fields: u8,
+    pub enum_names: i32,
+    pub enum_inside: i32,
+    pub enum_outside: i32,
 }
 
 /// How many fields a struct keeps inside itself.
@@ -90,6 +106,23 @@ impl Layout {
             Some(start + at as i32 * 8)
         };
         let structure = Structure::find()?;
+        let [option] = head(&Value::Option(None));
+        let [ok] = head(&Value::Ok(Box::new(Value::Unit)));
+        let [err] = head(&Value::Err(Box::new(Value::Unit)));
+        let [enumeration] = head(&Value::user_enum("a", "b", Payload::None));
+        if [ok, err] != [option + 1, option + 2] {
+            return None;
+        }
+        let fields = Payload::Fields(Fields::default());
+        // SAFETY: the enum is `repr(u8)`, so its first byte is its variant.
+        let carries_fields = unsafe { std::ptr::from_ref(&fields).cast::<u8>().read() };
+        // From where a value's `Fields` are to where an enum's are.
+        let Payload::Fields(inner) = &fields else {
+            return None;
+        };
+        let inner = std::ptr::from_ref(inner) as usize - std::ptr::from_ref(&fields) as usize;
+        let carries = start + i32::try_from(offset_of!(EnumValue, payload)).ok()?;
+        let from = carries + i32::try_from(inner).ok()? - structure.fields;
         Some(Self {
             int64: u16::from_ne_bytes(head(&Value::Int {
                 width: IntWidth::I64,
@@ -108,12 +141,24 @@ impl Layout {
             names: structure.names,
             inside: structure.inside,
             outside: structure.outside,
+            enumeration,
+            option,
+            ok,
+            err,
+            variant: start + i32::try_from(offset_of!(EnumValue, variant)).ok()?,
+            carries,
+            carries_fields,
+            enum_names: structure.names + from,
+            enum_inside: structure.inside + from,
+            enum_outside: structure.outside + from,
         })
     }
 }
 
 struct Structure {
     tag: u8,
+    /// Its `Fields`.
+    fields: i32,
     names: i32,
     inside: i32,
     outside: i32,
@@ -159,6 +204,7 @@ impl Structure {
         })?;
         Some(Self {
             tag,
+            fields: i32::try_from(fields).ok()?,
             names: i32::try_from(fields + offset_of!(Fields, names)).ok()?,
             inside: i32::try_from(inside).ok()?,
             outside: i32::try_from(outside).ok()?,
@@ -235,6 +281,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compiled_code_finds_what_an_enum_carries() {
+        let l = Layout::find().unwrap();
+        for all in [&["p", "q"][..], &["p", "q", "r"]] {
+            let names: Vec<Name> = all.iter().map(|n| Name::from(*n)).collect();
+            let names = Names::new(&names);
+            let values = (0..all.len()).map(|i| Value::int_i64(i as i64 + 5));
+            let fields = Payload::Fields(Fields::new(names, values));
+            let v = Value::user_enum("T", "V", fields);
+            assert_eq!(head(&v), [l.enumeration]);
+            // SAFETY: the offsets are those of a living enum.
+            unsafe {
+                let word = |at: usize| (at as *const usize).read();
+                let e = word(std::ptr::from_ref(&v) as usize + DATA as usize);
+                assert_eq!(word(e + HOLDERS as usize), 1);
+                assert_eq!(word(e + l.variant as usize), Name::from("V").address());
+                let carries = ((e + l.carries as usize) as *const u8).read();
+                assert_eq!(carries, l.carries_fields);
+                assert_eq!(word(e + l.enum_names as usize), names.address());
+                let values = if all.len() > INSIDE {
+                    word(e + l.enum_outside as usize)
+                } else {
+                    e + l.enum_inside as usize
+                };
+                let last = (values as *const Value).add(all.len() - 1);
+                assert_eq!(*last, Value::int_i64(all.len() as i64 + 4));
+            }
+        }
+        for other in [Payload::None, Payload::One(Value::Unit)] {
+            // SAFETY: the enum is `repr(u8)`.
+            let carries = unsafe { std::ptr::from_ref(&other).cast::<u8>().read() };
+            assert_ne!(carries, l.carries_fields);
+        }
+        let word = |v: &Value| {
+            let v = std::ptr::from_ref(v).cast::<u8>();
+            // SAFETY: an `Option`'s second word is a box or null.
+            unsafe { v.add(DATA as usize).cast::<usize>().read() }
+        };
+        assert_eq!(word(&Value::Option(None)), 0);
+        assert_ne!(word(&Value::Option(Some(Box::new(Value::Unit)))), 0);
     }
 
     #[test]

@@ -1,11 +1,9 @@
 mod arith;
-mod convert;
 mod display;
-mod heap;
 pub mod layout;
+mod limits;
 mod name;
 mod ops;
-mod tagged;
 mod text;
 mod width;
 
@@ -13,22 +11,12 @@ pub use arith::{
     binary, binary_f64, binary_i64, bit_not, bitwise, cast, compare, int_from_i128, int_to_i128,
     negate, promote_int, values_equal, ArithError, BitOp, NumOp,
 };
-pub use convert::{is_tag_representable, tagged_to_value, value_to_tagged};
 pub use display::{
     binding_display_name, render, type_display_name, TUPLE_TYPE, VARIANT_FIELDS_TYPE,
 };
-pub use heap::{
-    array_finish, array_get, array_len, array_push, clear_for_tests, concat_strings, enum_payload,
-    enum_variant_is, get_array, get_enum, get_string, heap_scope, heap_stats, int_range,
-    intern_string, make_int_range_array, store_enum, HeapScope, HeapStats, MAX_CALL_DEPTH,
-    MAX_COLLECTION_LEN, MAX_STRING_LEN,
-};
+pub use limits::{concat_strings, int_range, MAX_CALL_DEPTH, MAX_COLLECTION_LEN, MAX_STRING_LEN};
 pub use name::{Name, Names};
 pub use ops::{float_from_f64, float_to_f64, int_from_i64, int_to_i64};
-pub use tagged::{
-    float_tag, int_tag, tag_float_width, tag_int_width, tag_kind, TaggedVal, TAG_ARRAY, TAG_BOOL,
-    TAG_CHAR, TAG_ENUM, TAG_ERROR, TAG_FLOAT, TAG_INT, TAG_STRING, TAG_UNIT,
-};
 pub use text::Text;
 pub use width::{FloatWidth, IntWidth, OverflowError};
 
@@ -221,6 +209,7 @@ pub struct EnumValue {
 
 /// What a variant carries.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[repr(u8)]
 pub enum Payload {
     #[default]
     None,
@@ -504,6 +493,19 @@ impl Value {
             .enumerate()
             .map(|(i, v)| (index_name(i), v));
         Self::user_struct(tuple_type_name(), Fields::from_pairs(fields))
+    }
+
+    /// Element `at` of an array a loop goes over, which nothing else changes:
+    /// taken out of it, unless others hold the array too.
+    pub fn next_item(&mut self, at: usize) -> Option<Self> {
+        let Self::Array(items) = self else {
+            return None;
+        };
+        items.get(at)?;
+        Some(match std::sync::Arc::get_mut(items) {
+            Some(items) => std::mem::replace(&mut items[at], Self::Unit),
+            None => items[at].clone(),
+        })
     }
 
     pub fn user_enum(

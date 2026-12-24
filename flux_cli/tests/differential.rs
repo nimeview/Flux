@@ -5,8 +5,6 @@
 
 mod recorded;
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
-
 use flux_cli::pipeline::{compile_with_mode, source_from};
 use flux_diagnostics::FluxError;
 use flux_runtime::ExecutionMode;
@@ -14,13 +12,6 @@ use flux_runtime::ExecutionMode;
 /// What the first `RECORDED` generated reactive programs print.
 static REACTIVE: recorded::Recorded = recorded::Recorded::new("reactive.txt");
 const RECORDED: u64 = 200;
-
-fn jit_test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-}
 
 /// Small deterministic generator (64-bit LCG); no external dependency.
 struct Gen(u64);
@@ -123,14 +114,15 @@ let r = f({a}, {b})\n"
 }
 
 /// `r`'s value, or the runtime error text; and whether the JIT compiled
-/// `f` itself (rather than falling back to the VM).
+/// `f` itself.
 fn run(src: &str, mode: ExecutionMode) -> (Result<String, String>, bool) {
+    flux_jit::native::hot_after(1);
     match compile_with_mode(source_from("<diff>", src), mode) {
         Ok(compiled) => {
             let native = compiled
                 .executor
                 .jit_stats()
-                .is_some_and(|s| !s.fallback_nodes.iter().any(|n| n == "f"));
+                .is_some_and(|s| s.compiled.iter().any(|n| n == "f"));
             let value = compiled
                 .executor
                 .get_value("r")
@@ -160,14 +152,11 @@ fn run(src: &str, mode: ExecutionMode) -> (Result<String, String>, bool) {
 
 #[test]
 fn jit_matches_vm_on_generated_programs() {
-    let _guard = jit_test_lock();
     let mut failures = Vec::new();
     let (mut values, mut errors, mut native) = (0, 0, 0);
     for seed in 0..300u64 {
         let src = Gen(seed.wrapping_mul(0x9E37_79B9) + 1).program();
-        flux_jit::reset_host_for_tests();
         let (vm, _) = run(&src, ExecutionMode::Vm);
-        flux_jit::reset_host_for_tests();
         let (jit, compiled) = run(&src, ExecutionMode::Jit);
         native += u32::from(compiled);
         match &vm {
@@ -354,6 +343,8 @@ impl ReactiveGen {
 fn run_reactive(dir: &std::path::Path, engine: &str) -> String {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_flux"))
         .args(["run", engine, "--no-cache", "--quiet", "main.fl"])
+        // The JIT compiles all code before it first runs.
+        .env("FLUX_JIT_HOT", "1")
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .output()
@@ -370,7 +361,6 @@ fn run_reactive(dir: &std::path::Path, engine: &str) -> String {
 /// whichever branch the call is in and whichever engine runs the `rfn`.
 #[test]
 fn derived_if_tracks_reads_through_an_rfn() {
-    let _guard = jit_test_lock();
     let dir = tempfile::tempdir().unwrap();
     for (body, want) in [
         (
@@ -408,7 +398,6 @@ fn derived_if_tracks_reads_through_an_rfn() {
 /// ends; a recomputation that fails then ends the program, and no watch runs.
 #[test]
 fn failed_settling_ends_the_batch_without_watches() {
-    let _guard = jit_test_lock();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("main.fl"),
@@ -429,11 +418,9 @@ fn failed_settling_ends_the_batch_without_watches() {
     assert_eq!(vm, run_reactive(dir.path(), "--jit"));
 }
 
-/// A native failure replays on the VM, so the error, its trace, and writes
-/// made before it are the VM's.
+/// The error, its trace, and the writes made before it are the same.
 #[test]
 fn runtime_error_reports_the_same_trace_on_both_engines() {
-    let _guard = jit_test_lock();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("main.fl"),
@@ -461,7 +448,6 @@ fn runtime_error_reports_the_same_trace_on_both_engines() {
 /// branch's source must not rerun it while an outer handler's write is pending.
 #[test]
 fn untaken_branch_write_does_not_settle_a_derived_if() {
-    let _guard = jit_test_lock();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("main.fl"),
@@ -485,7 +471,6 @@ fn untaken_branch_write_does_not_settle_a_derived_if() {
 
 #[test]
 fn jit_matches_vm_on_generated_reactive_programs() {
-    let _guard = jit_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("main.fl");
     let mut failures = Vec::new();
@@ -535,18 +520,18 @@ fn jit_matches_vm_on_generated_reactive_programs() {
             let shown = vm.replace(&format!("{}/", root.display()), "");
             REACTIVE.check_hash(&src, &shown);
         }
-        // `--verbose` lists what fell back to the VM.
+        // `--verbose` lists what is compiled.
         let stats = std::process::Command::new(env!("CARGO_BIN_EXE_flux"))
             .args(["run", "--jit", "--verbose", "--no-cache", "main.fl"])
+            .env("FLUX_JIT_HOT", "1")
             .current_dir(dir.path())
             .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn flux");
         let stats = String::from_utf8_lossy(&stats.stderr).into_owned();
-        // Programs where at least one handler ran natively.
-        let handlers = src.matches("\non ").count();
-        let fell_back = stats.matches("__on_").count();
-        native_handlers += u32::from(stats.contains("JIT stats") && fell_back < handlers);
+        // Programs where at least one handler ran as machine code.
+        let compiled = stats.lines().find(|l| l.starts_with("compiled: "));
+        native_handlers += u32::from(compiled.is_some_and(|l| l.contains("on ")));
     }
     eprintln!("finished {finished}, failed {failed}, invalid {invalid}, native {native_handlers}");
     let shown = failures.len().min(3);

@@ -23,9 +23,9 @@ use std::sync::Arc;
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
-use flux_ir::flat::{FlatFn, FlatProgram, Op, Shape};
+use flux_ir::flat::{FlatFn, FlatProgram, Op, Shape, Variant};
 use flux_value::layout::Layout;
-use flux_value::Value as V;
+use flux_value::{Payload, Value as V};
 use types::Facts;
 
 /// The function returned, its value in the frame's first register.
@@ -52,6 +52,10 @@ pub struct Context {
 /// What the VM does for compiled code. Each gets the context, a frame, and
 /// a function's number.
 pub struct Host {
+    /// The values of the program's constants, and of its variants without a
+    /// payload. They live as long as the code.
+    pub consts: *const V,
+    pub units: *const V,
     /// Does the instruction at `at`: the next one, or [`FAILED`].
     pub step: extern "C" fn(*mut Context, *mut V, i64, i64) -> i64,
     /// Finishes the frame from instruction `at` on: [`DONE`], [`DONE_ON_VM`],
@@ -119,11 +123,17 @@ const HOT_AFTER: u32 = 1000;
 
 thread_local! {
     static FAIL_EVERY: Cell<u64> = const { Cell::new(0) };
-    static HOT: Cell<u32> = const { Cell::new(HOT_AFTER) };
+    static HOT: Cell<u32> = Cell::new(
+        (std::env::var("FLUX_JIT_HOT").ok())
+            .and_then(|n| n.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(HOT_AFTER),
+    );
 }
 
 /// For tests: in executors this thread makes from now on, `n` calls or turns
-/// of loops make code hot; 1 compiles everything at once, 0 is the default.
+/// of loops make code hot; 1 compiles everything at once, also what does not
+/// gain from it, 0 is the default. `FLUX_JIT_HOT=n` does it for a process.
 #[doc(hidden)]
 pub fn hot_after(n: u32) {
     HOT.set(if n == 0 { HOT_AFTER } else { n });
@@ -206,6 +216,29 @@ extern "C" fn structure(to: *mut V, from: *mut V, shape: *const Shape) {
     }
 }
 
+/// Makes `to` a variant with fields, their values from `from` on, which it
+/// takes.
+extern "C" fn fields(to: *mut V, from: *mut V, variant: *const Variant, shape: *const Shape) {
+    // SAFETY: as in `structure`.
+    unsafe {
+        let (variant, shape) = (&*variant, &*shape);
+        let values = std::slice::from_raw_parts_mut(from, shape.order.len());
+        let payload = Payload::Fields(shape.fields(values));
+        let v = V::user_enum(variant.type_name, variant.name, payload);
+        *to = v;
+    }
+}
+
+/// Moves or copies element `at` of the array in `items` to `to`; it exists.
+extern "C" fn item(to: *mut V, items: *mut V, at: u64) {
+    // SAFETY: two registers of the caller's frame, not the same one.
+    unsafe {
+        if let Some(v) = (*items).next_item(at as usize) {
+            *to = v;
+        }
+    }
+}
+
 /// Makes the array or struct in `v` its own, copying it if others hold it:
 /// its new address.
 extern "C" fn own(v: *mut V) -> *const std::ffi::c_void {
@@ -246,6 +279,8 @@ struct Helpers<T> {
     push_value: T,
     array: T,
     structure: T,
+    fields: T,
+    item: T,
     own: T,
     float_rem: T,
 }
@@ -263,6 +298,8 @@ impl<T: Copy> Helpers<T> {
             push_value: f(self.push_value),
             array: f(self.array),
             structure: f(self.structure),
+            fields: f(self.fields),
+            item: f(self.item),
             own: f(self.own),
             float_rem: f(self.float_rem),
         }
@@ -301,6 +338,8 @@ impl Ready {
             push_value: ("push_value", push_value as *const u8, &[W, W, W], Some(W)),
             array: ("array", array as *const u8, &[W, W, W], None),
             structure: ("structure", structure as *const u8, &[W, W, W], None),
+            fields: ("fields", fields as *const u8, &[W, W, W, W], None),
+            item: ("item", item as *const u8, &[W, W, W], None),
             own: ("own", own as *const u8, &[W], Some(W)),
             float_rem: ("float_rem", float_rem as *const u8, &[F64, F64], Some(F64)),
         };
@@ -375,6 +414,8 @@ impl Ready {
                     callees,
                     compiled: &n.chosen,
                     fail_every: n.fail_every,
+                    consts: n.host.consts,
+                    units: n.host.units,
                 },
             );
             module.define_function(*id, &mut context).ok()?;
@@ -408,7 +449,8 @@ impl Native {
             .map(|(w, f)| *w && f.as_ref().is_some_and(|f| f.code.len() <= MAX_CODE))
             .collect();
         let facts = types::analyse(p, &wanted);
-        let chosen = emit::choose(p, &facts);
+        let all = HOT.get() == 1;
+        let chosen = emit::choose(p, &facts, all);
         let long = |f: &FlatFn| {
             let turns = |(at, op): (usize, &Op)| op.target().is_some_and(|to| to <= at);
             calls(f).next().is_some() || f.code.iter().enumerate().any(turns)
@@ -417,7 +459,11 @@ impl Native {
             layout,
             facts,
             chosen,
-            long: p.fns.iter().map(|f| f.as_ref().is_some_and(long)).collect(),
+            long: p
+                .fns
+                .iter()
+                .map(|f| f.as_ref().is_some_and(|f| all || long(f)))
+                .collect(),
             entries: vec![Cell::new(None); p.fns.len()],
             loops: RefCell::default(),
             calls: vec![Cell::new(0); p.fns.len()],

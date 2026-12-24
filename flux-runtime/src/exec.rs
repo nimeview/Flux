@@ -12,6 +12,7 @@ mod eval;
 mod flat;
 mod live;
 mod native;
+mod one;
 mod place;
 mod timers;
 mod values;
@@ -22,45 +23,12 @@ use std::collections::{HashMap, HashSet};
 
 use flux_ir::{CompiledFunction, CompiledProgram, HandlerKind, NodeKind as IrNodeKind};
 
-use crate::backend::{ActiveBackend, EvalContext, ExecBackend};
 use crate::error::{ExecutorError, RuntimeError, TraceFrame};
 use crate::graph::{NodeId, NodeKind, ReactiveGraph, RuntimeValue};
 use crate::vm::validate_program;
 use crate::ExecutionMode;
 
 use values::{code_has_lazy_if, eval_const};
-
-/// Whether a handler's or watch's body has a loop: only then is it worth
-/// running compiled.
-fn has_loop(body: &[flux_ir::IrStmt]) -> bool {
-    use flux_ir::IrStmt;
-    body.iter().any(|stmt| match stmt {
-        IrStmt::While { .. } | IrStmt::For { .. } => true,
-        IrStmt::If {
-            then_body,
-            else_body,
-            ..
-        } => has_loop(then_body) || else_body.as_ref().is_some_and(|b| has_loop(b)),
-        _ => false,
-    })
-}
-
-/// The sources a body assigns at its top level: compiled code assigns no
-/// others (see `JitEngine::new`).
-type LoopTargets = std::sync::Arc<[String]>;
-
-/// [`LoopTargets`] of a body with a loop. One without runs on the VM: copying
-/// values into slots and back cost more than its code (an event took 20k
-/// instructions compiled, 11k interpreted).
-fn loop_targets(body: &[flux_ir::IrStmt]) -> Option<LoopTargets> {
-    let target = |stmt: &flux_ir::IrStmt| match stmt {
-        flux_ir::IrStmt::Assign {
-            target, slot: None, ..
-        } => Some(target.clone()),
-        _ => None,
-    };
-    has_loop(body).then(|| body.iter().filter_map(target).collect())
-}
 
 /// A function, with its place in `program.functions`.
 pub(crate) struct Function {
@@ -74,11 +42,6 @@ impl std::ops::Deref for Function {
     fn deref(&self) -> &CompiledFunction {
         &self.ir
     }
-}
-
-#[cfg(feature = "jit")]
-fn tagged_to_runtime(tv: flux_value::TaggedVal) -> RuntimeValue {
-    flux_value::tagged_to_value(tv)
 }
 
 /// What event dispatch and settling need: tables fixed at start, and buffers
@@ -98,12 +61,6 @@ struct ReactiveState {
     node_dynamic: Vec<bool>,
     /// Handler indices per event, in graph order.
     event_handlers: rustc_hash::FxHashMap<String, std::sync::Arc<[usize]>>,
-    /// Per handler: the sources compiled code may assign, if it has a loop.
-    handler_loops: Vec<Option<LoopTargets>>,
-    handler_keys: Vec<String>,
-    /// The same per watch.
-    watch_loops: Vec<Option<LoopTargets>>,
-    watch_keys: Vec<String>,
     /// Runnable watches in graph order, with the nodes that trigger each:
     /// the modules', then each instance's, in the order instances were made.
     watch_triggers: Vec<(usize, Vec<NodeId>)>,
@@ -145,18 +102,13 @@ pub struct Executor {
     flat: std::sync::Arc<flat::FlatCode>,
     /// Register stacks reused across runs of flat code.
     flat_stacks: Vec<flat::FlatStack>,
-    /// `program.nodes` index by binding name.
-    node_index: HashMap<String, usize>,
-    /// Functions that may read reactive values (see `flux_ir::graph_readers`).
-    graph_readers: rustc_hash::FxHashSet<String>,
     in_watch: bool,
     /// When true, `set_source` records mutations and skips propagation until flush.
     defer_propagation: bool,
     /// Kept apart so it does not spread the fields calls use over more cache lines.
     reactive: Box<ReactiveState>,
-    backend: ActiveBackend,
-    /// The functions whose bytecode is compiled, which come before the
-    /// backend's.
+    mode: ExecutionMode,
+    /// The code that is compiled, or may become so.
     compiled: native::Compiled,
     /// One entry per derived value being computed, innermost last: the graph
     /// reads it records when its dependencies are dynamic, or `None`. A stack,
@@ -164,8 +116,6 @@ pub struct Executor {
     tracking: Vec<Option<Vec<NodeId>>>,
     /// First runtime error; once set, evaluation unwinds and nothing else runs.
     trap: Option<Box<RuntimeError>>,
-    /// Compiled code failed: the VM reruns it, and runs everything from then on.
-    vm_only: bool,
     /// While modules initialize: the watches (by index) that may run, those
     /// of the modules initialized so far.
     initial_watches: Option<HashSet<usize>>,
@@ -368,25 +318,10 @@ impl Executor {
                 Some((meta.handler_index, triggers))
             })
             .collect();
-        let handler_loops = program.on_handlers.iter().map(|h| loop_targets(&h.body));
-        let handler_loops = handler_loops.collect();
-        let handler_keys = (0..program.on_handlers.len())
-            .map(|i| format!("__on_{i}"))
-            .collect();
-        let watch_loops = program.watches.iter().map(|w| loop_targets(&w.body));
-        let watch_loops = watch_loops.collect();
-        let watch_keys = (0..program.watches.len())
-            .map(|i| format!("__watch_{i}"))
-            .collect();
         let node_count = graph.nodes.len();
         let module_watch_count = watch_triggers.len();
-        let graph_readers =
-            flux_ir::graph_readers(&program, |name| graph.name_to_id.contains_key(name));
-
-        let backend = ActiveBackend::from_mode(mode, &program);
-        let native = by_index.iter().map(|f| backend.compiles(&f.name)).collect();
         let jit = mode == ExecutionMode::Jit;
-        let (flat, compiled) = flat::FlatCode::new(&program, by_index, native, jit)?;
+        let (flat, compiled) = flat::FlatCode::new(&program, by_index, jit)?;
 
         let mut this = Self {
             graph,
@@ -394,8 +329,6 @@ impl Executor {
             functions,
             flat: std::sync::Arc::new(flat),
             flat_stacks: Vec::new(),
-            node_index,
-            graph_readers: graph_readers.into_iter().collect(),
             in_watch: false,
             defer_propagation: false,
             reactive: Box::new(ReactiveState {
@@ -407,10 +340,6 @@ impl Executor {
                 node_of,
                 node_dynamic,
                 event_handlers,
-                handler_loops,
-                handler_keys,
-                watch_loops,
-                watch_keys,
                 watch_triggers,
                 watch_receivers: vec![None; module_watch_count],
                 watch_memory: vec![None; module_watch_count],
@@ -424,7 +353,7 @@ impl Executor {
                 dirty_stack: Vec::new(),
                 dirty_order: Vec::new(),
             }),
-            backend,
+            mode,
             compiled,
             tracking: Vec::new(),
             call_depth: 0,
@@ -436,7 +365,6 @@ impl Executor {
             timers: Box::default(),
             host: Box::new(host),
             trap: None,
-            vm_only: false,
             initial_watches: None,
         };
         // Modules initialize one after another, dependencies first. A
@@ -574,14 +502,6 @@ impl Executor {
         err.trace.push(TraceFrame { name, location });
     }
 
-    /// Compiled code has no effects until it succeeds and keeps no locations,
-    /// so a failure is discarded and the VM, the reference, runs it again and
-    /// reports the error.
-    pub(super) fn replay_on_vm(&mut self) {
-        self.vm_only = true;
-        let _ = flux_std::take_failure_detail();
-    }
-
     /// Parameter count of the user function `name`, if the program defines it.
     pub fn function_arity(&self, name: &str) -> Option<usize> {
         self.functions
@@ -620,18 +540,19 @@ impl Executor {
     }
 
     pub fn execution_mode(&self) -> ExecutionMode {
-        self.backend.mode()
+        if cfg!(feature = "jit") {
+            self.mode
+        } else {
+            ExecutionMode::Vm
+        }
     }
 
     #[cfg(feature = "jit")]
     pub fn jit_stats(&self) -> Option<flux_jit::JitStats> {
-        let mut stats = self.backend.jit_stats()?;
-        stats.native = (self.program.functions.iter().enumerate())
-            .filter(|(i, _)| self.compiled.compiled(*i))
-            .map(|(_, f)| f.name.clone())
-            .collect();
-        stats.returns = self.compiled.returns();
-        Some(stats)
+        (self.mode == ExecutionMode::Jit).then(|| flux_jit::JitStats {
+            compiled: self.flat.names_where(|i| self.compiled.compiled(i)),
+            returns: self.compiled.returns(),
+        })
     }
 
     #[cfg(not(feature = "jit"))]
@@ -846,7 +767,7 @@ impl Executor {
         self.set_trap_context(&format!("`{shown}`"), Some(&proto));
     }
 
-    /// Evaluate one derived node via the active backend, falling back to the VM.
+    /// Evaluates one derived node.
     fn eval_derived(&mut self, id: NodeId, idx: usize) -> RuntimeValue {
         if !self.reactive.components {
             return self.eval_derived_marked(id, idx);
@@ -867,12 +788,6 @@ impl Executor {
         // A static node records nothing, and hides its reads from an outer one.
         self.tracking.push(dynamic.then(Vec::new));
 
-        let ctx = EvalContext {
-            graph: &self.graph,
-            program: &self.program,
-            node_index: &self.node_index,
-        };
-        let name = &self.graph.nodes[id.0 as usize].name;
         let receiver = if self.live.instances.is_empty() {
             None
         } else {
@@ -882,21 +797,7 @@ impl Executor {
                 .copied()
                 .flatten()
         };
-        // Compiled code reads slot values, which are stale until recomputed;
-        // an instance's values run on the VM.
-        let native = if self.vm_only || self.reactive.stale_count > 0 || receiver.is_some() {
-            None
-        } else {
-            self.backend.try_eval_derived(name, &ctx)
-        };
-        let value = match native {
-            Some(Ok(v)) => v,
-            Some(Err(_)) => {
-                self.replay_on_vm();
-                self.eval_derived_with(receiver, idx)
-            }
-            None => self.eval_derived_with(receiver, idx),
-        };
+        let value = self.eval_derived_with(receiver, idx);
 
         if let Some(Some(tracked)) = self.tracking.pop() {
             self.commit_tracked_deps(id, tracked);
@@ -933,16 +834,6 @@ impl Executor {
             self.reactive.stale[at] = false;
             self.reactive.stale_count -= 1;
         }
-    }
-
-    /// Whether a derived value is stale right now.
-    pub(super) fn reactive_stale(&self) -> bool {
-        self.reactive.stale_count > 0
-    }
-
-    /// Whether the innermost value being computed records its reads.
-    pub(super) fn is_tracking(&self) -> bool {
-        matches!(self.tracking.last(), Some(Some(_)))
     }
 
     /// Records a read of graph node `id` by the value being computed. A
@@ -1079,57 +970,6 @@ impl Executor {
         self.reactive.dirty_order = order;
     }
 
-    /// Runs handler `idx` compiled, if that is worth it and works.
-    fn try_run_jit_on(&mut self, idx: usize, values: &[RuntimeValue]) -> bool {
-        let Some(targets) = self.reactive.handler_loops[idx].clone() else {
-            return false;
-        };
-        let key = self.reactive.handler_keys[idx].clone();
-        self.try_run_jit_body(&key, &targets, values)
-    }
-
-    /// [`Self::try_run_jit_on`] for a watch.
-    fn try_run_jit_watch(&mut self, idx: usize, prev: &[RuntimeValue]) -> bool {
-        let Some(targets) = self.reactive.watch_loops[idx].clone() else {
-            return false;
-        };
-        let key = self.reactive.watch_keys[idx].clone();
-        self.try_run_jit_body(&key, &targets, prev)
-    }
-
-    fn try_run_jit_body(&mut self, key: &str, targets: &[String], values: &[RuntimeValue]) -> bool {
-        // Compiled code reads a copy of the values: a stale one would be old.
-        if self.vm_only || self.reactive_stale() {
-            return false;
-        }
-        // The slots hold tagged handles until `apply_jit_assignments` reads them.
-        let _heap = flux_value::heap_scope();
-        let Some((result, slots)) = self.backend.try_run_handler(key, &self.graph, values) else {
-            return false;
-        };
-        if result.is_err() {
-            self.replay_on_vm();
-            return false;
-        }
-        self.apply_jit_assignments(targets, &slots);
-        true
-    }
-
-    #[cfg(feature = "jit")]
-    fn apply_jit_assignments(&mut self, targets: &[String], slots: &[u64]) {
-        let read = |target: &String| {
-            let tv = self.backend.slot_tagged_in_buffer(target, slots)?;
-            Some((target.clone(), tagged_to_runtime(tv)))
-        };
-        let assigned: Vec<(String, RuntimeValue)> = targets.iter().filter_map(read).collect();
-        for (target, value) in assigned {
-            self.set_source(&target, value);
-        }
-    }
-
-    #[cfg(not(feature = "jit"))]
-    fn apply_jit_assignments(&mut self, _targets: &[String], _slots: &[u64]) {}
-
     /// Whether the watch at `at` in `watch_triggers` should run: on its first
     /// run, or when a trigger's value differs by `==` from the one it saw
     /// last. If so, remembers the current values and returns the old value
@@ -1241,14 +1081,11 @@ impl Executor {
                 };
                 ran.insert(at);
                 let prev = self.program.watches[idx].prev.as_ref().map(|_| prev);
-                if receiver.is_some() || !self.try_run_jit_watch(idx, prev.as_slice()) {
-                    let body = self.flat.bodies().watches + idx;
-                    self.with_receiver(receiver, |this| this.run_flat(body, prev.as_slice()));
-                    if self.trap.is_some() {
-                        self.push_trace_frame("watch".to_string(), None);
-                    }
-                }
-                if self.trap.is_none() {
+                let body = self.flat.bodies().watches + idx;
+                self.with_receiver(receiver, |this| this.run_flat(body, prev.as_slice()));
+                if self.trap.is_some() {
+                    self.push_trace_frame("watch".to_string(), None);
+                } else {
                     self.flush_propagation();
                 }
                 if self.trap.is_some() {

@@ -1031,6 +1031,7 @@ let a = sum(range(1000))\nlet b = grid()\nlet c = last([\"a\", \"b\", \"c\"])\n"
         flux_runtime::ExecutionMode::Vm,
         flux_runtime::ExecutionMode::Jit,
     ] {
+        flux_jit::native::hot_after(1);
         let compiled = flux_cli::pipeline::compile_with_mode(source_from("<index>", src), mode)
             .unwrap_or_else(|failure| panic!("{:?}", failure.diagnostics.errors));
         assert_eq!(
@@ -1049,10 +1050,7 @@ let a = sum(range(1000))\nlet b = grid()\nlet c = last([\"a\", \"b\", \"c\"])\n"
             "{mode:?}"
         );
         if let Some(stats) = compiled.executor.jit_stats() {
-            assert!(
-                !stats.fallback_nodes.iter().any(|n| n == "sum"),
-                "{stats:?}"
-            );
+            assert!(stats.compiled.iter().any(|n| n == "sum"), "{stats:?}");
         }
         for bad in ["let r = [1, 2][2]\n", "let r = [1, 2][0 - 1]\n"] {
             let failure =

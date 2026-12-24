@@ -1,6 +1,5 @@
 mod codegen;
 pub mod flat;
-mod graph_readers;
 mod lower;
 mod resolve;
 
@@ -10,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 pub use codegen::{Codegen, IrCodegen};
 pub use flux_hir::WITH_FIELDS;
-pub use graph_readers::graph_readers;
 pub use lower::lower_to_ir;
 
 /// A call of a host function is `Call { name: EXTERN_PREFIX + name }`, in

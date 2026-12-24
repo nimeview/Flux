@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
 
 use flux_value::{
-    binary, cast, compare, int_from_i128, negate, tagged_to_value, value_to_tagged, values_equal,
-    ArithError, FloatWidth, IntWidth, NumOp, Value,
+    binary, cast, compare, int_from_i128, negate, values_equal, ArithError, FloatWidth, IntWidth,
+    NumOp, Value,
 };
 
 fn int(width: IntWidth, n: i128) -> Value {
@@ -104,20 +104,6 @@ fn casts_are_checked() {
         cast(&Value::string("1"), "Int"),
         Err(ArithError::InvalidCast)
     );
-}
-
-#[test]
-fn tagged_round_trip_keeps_width() {
-    for v in [
-        int(IntWidth::I8, -5),
-        int(IntWidth::U32, u32::MAX as i128),
-        int(IntWidth::U64, u64::MAX as i128),
-        Value::int_i64(i64::MIN),
-        f32v(1.25),
-        Value::float_f64(-0.5),
-    ] {
-        assert_eq!(tagged_to_value(value_to_tagged(&v)), v);
-    }
 }
 
 /// `Float64` operands take a path of their own; it must give what IEEE

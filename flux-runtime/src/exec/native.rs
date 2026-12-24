@@ -62,12 +62,13 @@ impl Compiled {
 
 #[cfg(not(feature = "jit"))]
 impl Compiled {
-    pub(super) fn new(_: &flux_ir::flat::FlatProgram, _: &[bool]) -> Self {
+    pub(super) fn new(
+        _: &flux_ir::flat::FlatProgram,
+        _: &[bool],
+        _: &[RuntimeValue],
+        _: &[RuntimeValue],
+    ) -> Self {
         Self::default()
-    }
-
-    pub(super) fn has(&self, _: usize) -> bool {
-        false
     }
 
     pub(super) fn may_take(&self, _: usize) -> bool {
@@ -101,7 +102,7 @@ impl Executor {
 #[cfg(feature = "jit")]
 mod with_jit {
     use super::{Compiled, Executor, RuntimeValue, Went};
-    use crate::exec::flat::{is_plain, COUNTING, SINGLE};
+    use crate::exec::flat::{is_plain, COUNTING};
     use flux_ir::flat::FlatProgram;
     use flux_jit::native::{Context, Host, Native, DONE, DONE_ON_VM, FAILED};
     use std::ptr::addr_of_mut;
@@ -116,9 +117,18 @@ mod with_jit {
 
     impl Compiled {
         /// Finds which of the functions `wanted` names gain from being
-        /// compiled, which happens once they are hot.
-        pub(in crate::exec) fn new(program: &FlatProgram, wanted: &[bool]) -> Self {
+        /// compiled, which happens once they are hot. `consts` and `units`,
+        /// the values of the constants and of the variants without a
+        /// payload, must stay where they are.
+        pub(in crate::exec) fn new(
+            program: &FlatProgram,
+            wanted: &[bool],
+            consts: &[RuntimeValue],
+            units: &[RuntimeValue],
+        ) -> Self {
             let host = Host {
+                consts: consts.as_ptr(),
+                units: units.as_ptr(),
                 step,
                 finish,
                 call,
@@ -130,10 +140,6 @@ mod with_jit {
                 turns: native.as_ref().map(|n| n.hot_after),
                 native,
             }
-        }
-
-        pub(in crate::exec) fn has(&self, function: usize) -> bool {
-            (self.native.as_ref()).is_some_and(|n| n.chosen(function))
         }
 
         /// Whether the VM may call `function` as compiled code.
@@ -283,21 +289,6 @@ mod with_jit {
             self.trap.is_none().then_some(value)
         }
 
-        /// The VM does one instruction of a compiled function: the next one,
-        /// or `None` after a runtime error.
-        fn step(&mut self, frame: &mut [RuntimeValue], index: usize, at: usize) -> Option<usize> {
-            let mut stack = self.flat_stacks.pop().unwrap_or_default();
-            stack.swap(frame);
-            self.run_loop::<SINGLE>(&mut stack, index, at, &[], &[]);
-            let failed = self.trap.is_some();
-            let next = stack.next;
-            if !failed {
-                stack.swap(frame);
-            }
-            self.keep_flat_stack(stack);
-            (!failed).then_some(next)
-        }
-
         /// Calls compiled function `index` on registers of its own.
         fn call_apart(&mut self, args: &mut [RuntimeValue], index: usize) -> Option<RuntimeValue> {
             let mut stack = self.flat_stacks.pop().unwrap_or_default();
@@ -331,9 +322,14 @@ mod with_jit {
         let f = f as usize;
         // SAFETY: see `parts`.
         let (this, frame) = unsafe { parts(context, frame, |e| e.flat.regs(f)) };
-        match this.step(frame, f, at as usize) {
+        // SAFETY: the executor keeps its code as long as it lives.
+        let code = unsafe { &*std::sync::Arc::as_ptr(&this.flat) };
+        match this.one(code, f, at as usize, frame) {
             Some(next) => next as i64,
-            None => FAILED,
+            None => {
+                this.name_frame(f, at as usize + 1);
+                FAILED
+            }
         }
     }
 

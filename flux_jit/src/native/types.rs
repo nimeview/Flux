@@ -33,6 +33,8 @@ struct Defs {
     /// instruction builds it.
     fields: Vec<Vec<(Name, Def)>>,
     names: Vec<Option<Names>>,
+    /// Per type: whether some instruction builds an array of it.
+    array: Vec<bool>,
     /// Union-find over what is one variable: definitions of a register that
     /// meet where paths join. A copy has the type of its source, but is
     /// another variable.
@@ -56,6 +58,7 @@ impl Defs {
         self.element.push(None);
         self.fields.push(Vec::new());
         self.names.push(None);
+        self.array.push(false);
         n
     }
 
@@ -86,6 +89,7 @@ impl Defs {
             (None, y) => self.element[a as usize] = y,
             _ => {}
         }
+        self.array[a as usize] |= self.array[b as usize];
         let names = self.names[b as usize];
         if let Some(names) = names {
             self.built(a, names);
@@ -126,6 +130,11 @@ impl Defs {
         e
     }
 
+    fn is_array(&mut self, def: Def) {
+        let def = root(&mut self.same, def);
+        self.array[def as usize] = true;
+    }
+
     fn join(&mut self, a: Def, b: Def) {
         self.unify(a, b);
         let (a, b) = (root(&mut self.variable, a), root(&mut self.variable, b));
@@ -138,6 +147,8 @@ impl Defs {
 pub(super) struct Held {
     pub kind: Kind,
     pub variable: u32,
+    /// Surely an array and not, say, a map, unless a guess is wrong.
+    pub array: bool,
 }
 
 /// What is known about one function.
@@ -244,6 +255,8 @@ fn live(f: &FlatFn, p: &FlatProgram) -> Vec<bool> {
 struct Signatures {
     params: Vec<Vec<Def>>,
     results: Vec<Def>,
+    /// Per reactive value.
+    nodes: Vec<Def>,
 }
 
 /// What `op` says about types; `now` is what each register holds before it
@@ -298,6 +311,7 @@ fn learn(
         }
         Op::IsVariant { .. } => t.is(d, Kind::Bool),
         Op::Array { a, n, .. } => {
+            t.is_array(d);
             let e = t.element(d);
             (a..a + n).for_each(|r| t.unify(e, g(r)));
         }
@@ -306,6 +320,9 @@ fn learn(
             t.unify(d, e);
         }
         Op::SetIndex { a, v, .. } | Op::Push { a, v } => {
+            if matches!(op, Op::Push { .. }) {
+                t.is_array(g(a));
+            }
             let e = t.element(g(a));
             t.unify(e, g(v));
         }
@@ -359,10 +376,10 @@ fn learn(
             t.unify(d, s.results[usize::from(f)]);
         }
         Op::Return { a } => {
-            if let Some(result) = s.results.get(me) {
-                t.unify(*result, g(a));
-            }
+            t.unify(s.results[me], g(a));
         }
+        Op::Read { n, .. } => t.unify(d, s.nodes[usize::from(n)]),
+        Op::Write { a, n, .. } => t.unify(s.nodes[usize::from(n)], g(a)),
         // What the rest writes is known by how it is used, if at all.
         _ => {}
     }
@@ -498,8 +515,16 @@ fn owning(f: &FlatFn, held: &[Held], written: &[[Held; 2]], reached: &[bool]) ->
 pub(super) fn analyse(p: &FlatProgram, wanted: &[bool]) -> Vec<Option<Facts>> {
     let mut t = Defs::default();
     let s = Signatures {
-        params: p.params.iter().map(|n| t.many(usize::from(*n))).collect(),
-        results: t.many(p.params.len()),
+        // Of functions, then of the other bodies.
+        params: (0..p.fns.len())
+            .map(|i| match (p.params.get(i), &p.fns[i]) {
+                (Some(n), _) => t.many(usize::from(*n)),
+                (None, Some(f)) => t.many(usize::from(f.params)),
+                (None, None) => Vec::new(),
+            })
+            .collect(),
+        results: t.many(p.fns.len()),
+        nodes: t.many(p.nodes),
     };
     let chosen = |i: usize| {
         let f = p.fns[i].as_ref().filter(|_| wanted[i])?;
@@ -517,6 +542,7 @@ pub(super) fn analyse(p: &FlatProgram, wanted: &[bool]) -> Vec<Option<Facts>> {
     let hold = |t: &mut Defs, def: Def| Held {
         kind: t.kind[root(&mut t.same, def) as usize].unwrap_or(Kind::Any),
         variable: root(&mut t.variable, def),
+        array: t.array[root(&mut t.same, def) as usize],
     };
     let mut facts = |(f, live, walked): (&FlatFn, Vec<bool>, Walked)| {
         let regs = usize::from(f.regs);
@@ -532,6 +558,7 @@ pub(super) fn analyse(p: &FlatProgram, wanted: &[bool]) -> Vec<Option<Facts>> {
         let nothing = Held {
             kind: Kind::Any,
             variable: 0,
+            array: false,
         };
         let mut held = vec![nothing; (f.code.len() + 1) * regs];
         for (at, state) in states.iter().enumerate() {
