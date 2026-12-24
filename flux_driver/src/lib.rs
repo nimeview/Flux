@@ -7,7 +7,7 @@ mod pipeline;
 
 pub use cache::{
     cache_key_for_path, cache_matches, deserialize_program, get_analysis_cache, serialize_program,
-    CompileCache,
+    CompileCache, WEB_RUNTIME_MARK,
 };
 pub use flux_resolve::canonical_path;
 pub use options::{CompileOptions, CompilePhase};

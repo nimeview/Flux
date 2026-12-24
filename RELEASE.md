@@ -34,6 +34,7 @@ Stable: parsing and module resolution with per-file diagnostics; the type checke
 
 Experimental, not covered by stability:
 - `--jit` (Cranelift): opt-in. It must match the VM or fall back to it.
+- `flux build --target web` and `flux serve`: programs in a browser.
 - `flux lsp` (one-shot JSON): deprecated in favor of `lsp-server`.
 - `flux migrate`: rewrites older forms to the current syntax.
 

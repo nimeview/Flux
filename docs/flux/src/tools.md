@@ -28,7 +28,34 @@ Checks imports and types without running the program. It accepts `extern fn` dec
 
 Importing a module the target lacks is E034: "`fs` is not available on target `web`". Naming an unavailable function in an import is also E034. With `import io`, using such a function is E034 where it is used.
 
-An unknown target is an error: "unknown target `mars`; the targets are `cli` and `web`". `web` can only be checked. Nothing builds or runs for it yet.
+An unknown target is an error: "unknown target `mars`; the targets are `cli` and `web`". `flux build` and [`flux serve`](#flux-serve) use `web`.
+
+## flux build
+
+```bash
+flux build --target web                  # the entry in flux.toml, into dist beside it
+flux build --target web app.fl           # a specific file, into ./dist
+flux build --target web app.fl --out site
+```
+
+Makes a web page of the program: a folder with `index.html`, `flux.js`, `flux_web.wasm`, and `app.flxc`, the compiled program. Any server that gives out files can host it. The program is compiled and checked but not run: its modules and `main` start when the page is opened.
+
+It behaves there as under `flux run`. What it prints goes to the browser's console, and timers run while the page is open. A runtime error stops the program and is shown above the page. A program cannot draw on the page yet.
+
+A `style.css` beside the program is copied and linked. An `index.html` there is used in place of the usual one; it must contain `<script type="module" src="flux.js"></script>`. Files of these names in the folder are replaced, others stay. The program's own folder is refused.
+
+A program that declares an `extern fn` or uses a part of the library the target lacks is an error. Events and callbacks nested in each other by thousands fill a browser's stack sooner than under `flux run`; that is the runtime error "call depth limit exceeded".
+
+Pages run on `flux_web.wasm`, a file apart from `flux`. Build it with `scripts/build-web.sh` in Flux's sources, which puts it beside the `flux` built there. `FLUX_WEB_RUNTIME` names one elsewhere. It must come from the same sources as `flux`.
+
+## flux serve
+
+```bash
+flux serve               # the entry in flux.toml
+flux serve app.fl --port 3000
+```
+
+Shows the same page at `http://127.0.0.1:8000/`, to this computer only, and writes no files. The program is compiled again each time the page is loaded, so after a change reload it. Its errors are printed in the terminal. Browsers do not run a page like this from a file opened by itself, so use `flux serve` to look at one.
 
 ## flux explain
 

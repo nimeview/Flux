@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use flux_cli::manifest::{init_project, PackageManifest};
 use flux_cli::output::{print_jit_stats, print_runtime_with, report_failure, report_warnings};
 use flux_cli::pipeline::{check_file as typecheck_file, compile_file_with_options, CompileOptions};
-use flux_cli::repl;
+use flux_cli::{repl, serve, web};
 use flux_fmt::format_source;
 use flux_lsp::analyze_source;
 use flux_runtime::ExecutionMode;
@@ -75,6 +75,31 @@ enum Commands {
         /// only: no files, processes, environment, or standard input)
         #[arg(long, default_value = "cli")]
         target: String,
+    },
+    /// Build a program for a web page: a folder for any server of files
+    Build {
+        /// Path to the source file (defaults to the entry point declared in ./flux.toml)
+        file: Option<String>,
+        /// What to build for: `web`
+        #[arg(long)]
+        target: String,
+        /// The folder to write (default: `dist`, beside flux.toml when no file is given)
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        /// Fail instead of updating flux.lock when dependencies changed
+        #[arg(long)]
+        locked: bool,
+    },
+    /// Show a program's web page on this computer, built again at each load
+    Serve {
+        /// Path to the source file (defaults to the entry point declared in ./flux.toml)
+        file: Option<String>,
+        /// The port on 127.0.0.1
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+        /// Fail instead of updating flux.lock when dependencies changed
+        #[arg(long)]
+        locked: bool,
     },
     /// Interactive read-eval-print loop
     Repl {
@@ -197,6 +222,19 @@ fn main() {
                 Err(()) => 1,
             }
         }
+        Commands::Build {
+            file,
+            target,
+            out,
+            locked,
+        } => match build_cmd(file.as_deref(), &target, out, locked) {
+            Ok(()) => 0,
+            Err(()) => 1,
+        },
+        Commands::Serve { file, port, locked } => match serve_cmd(file.as_deref(), port, locked) {
+            Ok(()) => 0,
+            Err(()) => 1,
+        },
         Commands::Repl { jit, vm } => repl::run(use_jit(jit, vm)).map_or(1, |_| 0),
         Commands::Fmt { file, write, check } => match fmt_file(&file, write, check) {
             Ok(()) => 0,
@@ -450,6 +488,57 @@ fn check_file(file: Option<&str>, locked: bool) -> Result<(), ()> {
             Ok(())
         }
         Err(failed) => report_failure(failed.source(), &failed.sources, &failed.diagnostics),
+    }
+}
+
+/// `flux build --target web`.
+fn build_cmd(
+    file: Option<&str>,
+    target: &str,
+    out: Option<std::path::PathBuf>,
+    locked: bool,
+) -> Result<(), ()> {
+    if target != "web" {
+        eprintln!(
+            "error: `flux build` builds for `web` only; `flux run` runs a program on this computer"
+        );
+        return Err(());
+    }
+    let path = std::path::PathBuf::from(resolve_run_target(file)?);
+    sync_project_lock(&flux_resolve::find_project_root(&path), locked)?;
+    let out = out.unwrap_or_else(|| {
+        let beside = match file {
+            Some(_) => None,
+            None => find_manifest(),
+        };
+        beside.map_or_else(|| "dist".into(), |manifest| manifest.with_file_name("dist"))
+    });
+    web::build(&path, &out).map_err(report_web_error)?;
+    println!("built {}", out.display());
+    Ok(())
+}
+
+/// `flux serve`.
+fn serve_cmd(file: Option<&str>, port: u16, locked: bool) -> Result<(), ()> {
+    let path = std::path::PathBuf::from(resolve_run_target(file)?);
+    sync_project_lock(&flux_resolve::find_project_root(&path), locked)?;
+    // Errors in the program show at once, and can be corrected while it runs.
+    if let Err(err @ web::WebError::Other(_)) = web::page_files(&path) {
+        report_web_error(err);
+        return Err(());
+    }
+    let listener = serve::listen(port).map_err(|e| {
+        eprintln!("error: cannot use port {port}: {e}; name another one with `--port`");
+    })?;
+    let port = listener.local_addr().map_or(port, |a| a.port());
+    println!("http://127.0.0.1:{port}/ (Ctrl+C stops it)");
+    serve::serve(&path, listener);
+    Ok(())
+}
+
+fn report_web_error(err: web::WebError) {
+    if let web::WebError::Other(message) = err {
+        eprintln!("error: {message}");
     }
 }
 

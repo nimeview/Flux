@@ -62,25 +62,33 @@ enum Way {
 const PLAIN: u8 = 0;
 pub(super) const COUNTING: u8 = 1;
 
+/// The bytecode of `program`, checked.
+pub(super) fn compile(
+    program: &flux_ir::CompiledProgram,
+) -> Result<flux_ir::flat::FlatProgram, ExecutorError> {
+    // It recurses over expressions, which can nest deeply.
+    let flat = stacker::maybe_grow(16 << 20, 64 << 20, || flat::compile(program));
+    let flat = flat.map_err(|refused| {
+        let name = display_fn_name(&refused.name);
+        if refused.too_large {
+            ExecutorError::TooLarge(name)
+        } else {
+            ExecutorError::Invalid(format!("no bytecode for `{name}`"))
+        }
+    })?;
+    for f in flat.fns.iter().flatten() {
+        flat::verify(f, &flat).map_err(ExecutorError::Invalid)?;
+    }
+    Ok(flat)
+}
+
 impl FlatCode {
     pub(super) fn new(
         program: &flux_ir::CompiledProgram,
         functions: Vec<Rc<Function>>,
         jit: bool,
     ) -> Result<(Self, Compiled), ExecutorError> {
-        // It recurses over expressions, which can nest deeply.
-        let flat = stacker::maybe_grow(16 << 20, 64 << 20, || flat::compile(program));
-        let flat = flat.map_err(|refused| {
-            let name = display_fn_name(&refused.name);
-            if refused.too_large {
-                ExecutorError::TooLarge(name)
-            } else {
-                ExecutorError::Invalid(format!("no bytecode for `{name}`"))
-            }
-        })?;
-        for f in flat.fns.iter().flatten() {
-            flat::verify(f, &flat).map_err(ExecutorError::Invalid)?;
-        }
+        let flat = compile(program)?;
         let consts: Vec<_> = flat.consts.iter().map(to_runtime).collect();
         let unit = |v: &Variant| RuntimeValue::user_enum(v.type_name, v.name, Payload::None);
         let units: Vec<_> = flat.variants.iter().map(unit).collect();

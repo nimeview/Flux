@@ -93,3 +93,22 @@ pub extern "C" fn flux_text() -> *const u8 {
 pub extern "C" fn flux_text_len() -> usize {
     with(|state| state.text.len())
 }
+
+/// Why the program ended, as the text; 0 when it did not fail.
+#[no_mangle]
+pub extern "C" fn flux_error() -> i32 {
+    with(|state| match state.page.as_ref().and_then(Page::error) {
+        Some(message) => {
+            state.text = message.to_string();
+            1
+        }
+        None => 0,
+    })
+}
+
+/// [`flux_driver::WEB_RUNTIME_MARK`]. Nobody calls this: it keeps the mark
+/// in the file, where `flux build` looks for it.
+#[no_mangle]
+pub extern "C" fn flux_mark() -> *const u8 {
+    flux_driver::WEB_RUNTIME_MARK.as_ptr()
+}

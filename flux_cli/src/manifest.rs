@@ -54,7 +54,7 @@ pub fn init_project(dir: &Path, name: &str, lib: bool) -> miette::Result<()> {
         .map_err(|e| miette::miette!("failed to create .flux directories: {e}"))?;
     let gitignore = dir.join(".gitignore");
     if !gitignore.exists() {
-        let _ = fs::write(gitignore, "/target\n.flux/\n");
+        let _ = fs::write(gitignore, "/target\n/dist/\n.flux/\n");
     }
     Ok(())
 }

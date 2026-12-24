@@ -133,6 +133,30 @@ pub struct Executor {
     host: Box<timers::Host>,
 }
 
+/// An error naming the `extern fn`s of `program` that `host` does not give.
+fn check_host(program: &CompiledProgram, host: &Host) -> Result<(), ExecutorError> {
+    let mut missing: Vec<String> = program
+        .functions
+        .iter()
+        .flat_map(|f| f.body.iter())
+        .filter_map(|stmt| match stmt {
+            flux_ir::IrStmt::Return { expr: Some(code) } => code.iter().find_map(|i| match i {
+                flux_ir::Inst::Call { name, .. } => name.strip_prefix(flux_ir::EXTERN_PREFIX),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .filter(|name| !host.functions.contains_key(*name))
+        .map(str::to_string)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort();
+    missing.dedup();
+    Err(ExecutorError::MissingHostFunctions(missing))
+}
+
 impl Executor {
     /// Create an executor with the default VM engine.
     pub fn new(program: CompiledProgram) -> Result<Self, ExecutorError> {
@@ -144,6 +168,16 @@ impl Executor {
         Self::with_host(program, mode, Host::default())
     }
 
+    /// Whether `program` can start on a host that gives no functions, found
+    /// out without starting it.
+    pub fn check(program: &CompiledProgram) -> Result<(), ExecutorError> {
+        check_host(program, &Host::new())?;
+        let mut program = program.clone();
+        flux_ir::resolve_locals(&mut program);
+        validate_program(&program).map_err(ExecutorError::Invalid)?;
+        flat::compile(&program).map(|_| ())
+    }
+
     /// Create an executor for a host that gives the program's `extern fn`s.
     /// Every one the program declares must be provided.
     pub fn with_host(
@@ -151,25 +185,7 @@ impl Executor {
         mode: ExecutionMode,
         host: Host,
     ) -> Result<Self, ExecutorError> {
-        let mut missing: Vec<String> = program
-            .functions
-            .iter()
-            .flat_map(|f| f.body.iter())
-            .filter_map(|stmt| match stmt {
-                flux_ir::IrStmt::Return { expr: Some(code) } => code.iter().find_map(|i| match i {
-                    flux_ir::Inst::Call { name, .. } => name.strip_prefix(flux_ir::EXTERN_PREFIX),
-                    _ => None,
-                }),
-                _ => None,
-            })
-            .filter(|name| !host.functions.contains_key(*name))
-            .map(str::to_string)
-            .collect();
-        if !missing.is_empty() {
-            missing.sort();
-            missing.dedup();
-            return Err(ExecutorError::MissingHostFunctions(missing));
-        }
+        check_host(&program, &host)?;
         // Lowering already resolves slots; this covers IR built elsewhere.
         flux_ir::resolve_locals(&mut program);
         validate_program(&program).map_err(ExecutorError::Invalid)?;

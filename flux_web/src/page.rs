@@ -11,6 +11,7 @@ pub struct Page {
     executor: Executor,
     /// The exit status `flux run` would give so far.
     status: i32,
+    error: Option<String>,
 }
 
 impl Page {
@@ -24,6 +25,7 @@ impl Page {
         Ok(Page {
             executor,
             status: 0,
+            error: None,
         })
     }
 
@@ -48,6 +50,11 @@ impl Page {
 
     pub fn status(&self) -> i32 {
         self.status
+    }
+
+    /// The failure that ended the program.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     /// How long until [`Page::run_timers`] has something to do.
@@ -81,6 +88,7 @@ impl Page {
 
     fn fail(&mut self, message: &str) {
         self.status = 1;
+        self.error = Some(message.to_string());
         platform::write(Stream::Err, &format!("error: {message}\n"));
     }
 }
@@ -143,12 +151,11 @@ mod tests {
         }
         assert!(!page.runs());
         assert_eq!((page.status(), value(&page, "n")), (1, Some(1)));
+        assert!(page.error().unwrap().contains("division by zero"));
     }
 
     #[test]
     fn programs_that_cannot_start_say_why() {
-        let missing = page("extern fn ask() -> Int\nfn main() { let _x = ask() }\n");
-        assert!(missing.err().unwrap().contains("does not provide `ask`"));
         let old = Page::load(b"not a program").err().unwrap();
         assert!(old.contains("another version"), "{old}");
         let failed = page("let xs = [1]\nlet x = xs[1]\n").err().unwrap();

@@ -5,13 +5,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build -q --locked --profile web --target wasm32-unknown-unknown -p flux_web
 cargo build -q --locked --release -p flux_cli
+scripts/build-web.sh
 cargo build -q --locked --release -p flux_web --example pack
 
-wasm=target/wasm32-unknown-unknown/web/flux_web.wasm
-printf 'flux_web.wasm: %s KB, %s KB in gzip\n' \
-    "$(($(wc -c <"$wasm") / 1000))" "$(($(gzip -9c "$wasm" | wc -c) / 1000))"
+wasm=target/release/flux_web.wasm
 # binary_trees takes long and shows nothing the others do not.
 git ls-files '*.fl' | grep -v '^comparison/compute/binary_trees' |
     xargs node flux_web/js/compare.mjs target/release/flux target/release/examples/pack "$wasm"

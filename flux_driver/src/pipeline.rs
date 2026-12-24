@@ -310,11 +310,24 @@ pub struct Built {
 
 /// Compiles the program at `path` without running any of it, for the target
 /// set with `flux_std::set_target`. The cache is not read: a program there
-/// may have been checked for another target.
+/// may have been checked for another target. A program that could not start
+/// on a host without functions of its own is refused here.
 pub fn build_file(path: &Path) -> Result<Built, CompileFailed> {
     let options = CompileOptions::run(ExecutionMode::Vm).without_cache();
     let mut diagnostics = DiagnosticBag::new();
     let (artifacts, program) = file_to_ir(path, &options, &mut diagnostics)?;
+    if let Err(err) = Executor::check(&program) {
+        diagnostics.push(executor_error_diagnostic(
+            err,
+            &artifacts.hir,
+            &artifacts.source,
+        ));
+        return Err(CompileFailed::new(
+            artifacts.source,
+            artifacts.sources,
+            diagnostics,
+        ));
+    }
     Ok(Built {
         source: artifacts.source,
         sources: artifacts.sources,

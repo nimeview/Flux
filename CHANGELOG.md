@@ -6,7 +6,8 @@ Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 
 ### Added
 
-- `flux_web`, a new crate, runs compiled programs in WebAssembly on the same VM: output, events, timers, and errors are those of `flux run`. There is no command for it yet. `flux_driver::build_file` compiles a program without running it.
+- `flux_web`, a new crate, runs compiled programs in WebAssembly on the same VM: output, events, timers, and errors are those of `flux run`. `flux_driver::build_file` compiles a program without running it.
+- `flux build --target web` writes a folder that runs the program in a browser, for any server of files. `flux serve` shows it at `127.0.0.1:8000` and compiles it again at each load. Both need `flux_web.wasm`, which `scripts/build-web.sh` builds. What the program prints goes to the console; it cannot draw on the page yet.
 
 ### Changed
 

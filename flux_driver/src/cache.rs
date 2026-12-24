@@ -26,6 +26,15 @@ const MAX_CACHE_ENTRIES: usize = 64;
 /// Identity of the compiler that wrote a cache entry; see `build.rs`.
 pub const COMPILER_FINGERPRINT: &str = env!("FLUX_COMPILER_FINGERPRINT");
 
+/// Stands in every `flux_web.wasm`, so that `flux build` can tell whether it
+/// was built from the same sources as `flux`: then it reads what
+/// [`serialize_program`] writes and runs it as `flux run` does.
+pub const WEB_RUNTIME_MARK: &str = concat!(
+    "flux-web-runtime ",
+    env!("FLUX_WEB_RUNTIME_FINGERPRINT"),
+    ";"
+);
+
 #[derive(Default)]
 pub struct CompileCache {
     project_root: PathBuf,

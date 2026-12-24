@@ -565,6 +565,8 @@ Errors name types as written in Flux: `Int`, `Float`, `Option[Int]`, `Result[Int
 | Command | Description |
 |---------|-------------|
 | `flux run [--jit] [--verbose] file.fl` | Compile and execute |
+| `flux build --target web [file.fl] [--out DIR]` | Write a web page that runs the program (default folder: `dist`) |
+| `flux serve [file.fl] [--port N]` | Show that page at `127.0.0.1:8000`, compiled again at each load |
 | `flux repl [--jit]` | Interactive shell |
 | `flux check [--target cli\|web] file.fl` | Type-check only; the target defaults to `cli` (§11) |
 | `flux explain E0xx` | Print the code's section of the [error-code chapter](docs/flux/src/error-codes.md); `e2` and `2` also work; an unknown code exits 1 |
@@ -663,4 +665,6 @@ A call is an action, like an `act fn` call. Calling it in a derived value, `cons
 
 Importing a module the target lacks is **E034**: "`fs` is not available on target `web`". Naming an unavailable function in an import is also **E034**. With the whole module imported, as in `import io`, using such a function is **E034** where it is used.
 
-An unknown target is an error: "unknown target `mars`; the targets are `cli` and `web`". `web` can only be checked. Nothing builds or runs for it yet.
+An unknown target is an error: "unknown target `mars`; the targets are `cli` and `web`".
+
+`flux build --target web` compiles a program for a page without running it. In a browser it runs on the same VM: results, errors, and traces are those of `flux run`, with the output in the console and `main` started when the page opens. A trace names files from the folder all sources share. Events and callbacks nested in each other may reach "call depth limit exceeded" sooner than the limit in §6, when they fill the browser's stack.

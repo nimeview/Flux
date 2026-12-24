@@ -5,4 +5,6 @@ pub mod migrate;
 pub mod output;
 pub mod pipeline;
 pub mod repl;
+pub mod serve;
 pub mod test_runner;
+pub mod web;

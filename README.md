@@ -45,6 +45,8 @@ cd my_app
 | Command | What it does |
 |---|---|
 | `flux run [file]` | compile and run |
+| `flux build --target web [file]` | make a web page that runs the program (experimental) |
+| `flux serve [file]` | show that page on this computer (experimental) |
 | `flux check [file]` | check without running |
 | `flux explain E001` | explain a diagnostic code |
 | `flux test [filter]` | run every `fn test_*()` in the project |
@@ -65,7 +67,7 @@ cd my_app
 
 ## Status
 
-Version 0.6.0 ([what changed](docs/flux/src/whats-new.md)). The language surface is stable on Linux and macOS, while the JIT and `flux migrate` are experimental. There is no package registry yet, only local path dependencies. See [Status and limits](docs/flux/src/status.md).
+Version 0.6.0 ([what changed](docs/flux/src/whats-new.md)). The language surface is stable on Linux and macOS, while the JIT, `flux build`, `flux serve`, and `flux migrate` are experimental. There is no package registry yet, only local path dependencies. See [Status and limits](docs/flux/src/status.md).
 
 ## Working on Flux
 
