@@ -39,6 +39,12 @@ fn results(src: &str, calls: &[&str]) -> (String, Vec<String>) {
     let vm = run_on(&src, calls, ExecutionMode::Vm);
     let jit = run_on(&src, calls, ExecutionMode::Jit);
     assert_eq!(vm, jit, "the JIT differs on\n{src}");
+    // Compiled code must be able to go back to the VM anywhere.
+    let every = 1 + src.len() as u64 % 40;
+    flux_jit::native::fail_every(every);
+    let jit = run_on(&src, calls, ExecutionMode::Jit);
+    flux_jit::native::fail_every(0);
+    assert_eq!(vm, jit, "every {every}th check fails in\n{src}");
     (format!("{src}\n{}", calls.join(" ")), vm)
 }
 

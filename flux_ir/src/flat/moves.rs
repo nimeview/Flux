@@ -72,7 +72,7 @@ pub(super) fn move_last_uses(f: &mut FlatFn, program: &FlatProgram) {
 
 impl Op {
     /// Calls `see` with every register whose value the instruction uses.
-    fn reads(&self, f: &FlatFn, program: &FlatProgram, mut see: impl FnMut(Reg)) {
+    pub fn reads(&self, f: &FlatFn, program: &FlatProgram, mut see: impl FnMut(Reg)) {
         let mut span = |a: Reg, n: usize| {
             for r in usize::from(a)..usize::from(a) + n {
                 see(r as Reg);
@@ -181,7 +181,7 @@ impl Op {
     }
 
     /// The register it replaces on every path, if it is one alone.
-    fn always_writes(&self) -> Option<Reg> {
+    pub fn always_writes(&self) -> Option<Reg> {
         match *self {
             Op::Copy { d, .. }
             | Op::Take { d, .. }

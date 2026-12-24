@@ -1,0 +1,403 @@
+//! Functions compiled from bytecode against the VM: values, errors with their
+//! traces, and going back to the VM from any check.
+
+use flux_cli::pipeline::{compile_with_mode, source_from};
+use flux_runtime::{ExecutionMode, Executor};
+
+fn executor(src: &str, mode: ExecutionMode) -> Executor {
+    match compile_with_mode(source_from("t.fl", src), mode) {
+        Ok(compiled) => compiled.executor,
+        Err(failed) => panic!("did not compile:\n{src}\n{:?}", failed.diagnostics.errors),
+    }
+}
+
+fn top(executor: &mut Executor) -> String {
+    match executor.call("top", &[]) {
+        Ok(v) => v.display_string(),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+/// What `top` gives on the VM, after checking that compiled code gives the
+/// same, also when every `n`th check in it fails.
+fn same(src: &str, every: &[u64]) -> (String, Vec<String>) {
+    let vm = top(&mut executor(src, ExecutionMode::Vm));
+    let mut names = Vec::new();
+    for n in every {
+        flux_jit::native::fail_every(*n);
+        let mut jit = executor(src, ExecutionMode::Jit);
+        flux_jit::native::fail_every(0);
+        // Twice: nothing may be left over from the first time.
+        for _ in 0..2 {
+            // An error ends an executor's work, so it has no second result.
+            let result = top(&mut jit);
+            assert_eq!(result, vm, "every {n}th check fails in\n{src}");
+        }
+        names = jit.jit_stats().map(|s| s.native).unwrap_or_default();
+    }
+    (vm, names)
+}
+
+const EVERY: [u64; 8] = [0, 1, 2, 3, 5, 8, 21, 144];
+
+/// Runs `src`, in which every function `compiled` names must be.
+fn run(src: &str, compiled: &[&str]) -> String {
+    let (result, names) = same(src, &EVERY);
+    for name in compiled {
+        assert!(
+            names.iter().any(|n| n == name),
+            "`{name}` is not among the compiled {names:?}"
+        );
+    }
+    result
+}
+
+#[test]
+fn numbers_loops_and_calls() {
+    let src = "import math { sqrt }\n\
+fn mean(xs: [Float]) -> Float {\n    let mut s = 0.0\n    for x in xs { s += x }\n    s / xs.len() as Float\n}\n\
+fn odd(n: Int) -> Bool { n % 2 != 0 }\n\
+fn collatz(start: Int) -> Int {\n    let mut n = start\n    let mut steps = 0\n    while n != 1 {\n        if odd(n) { n = 3 * n + 1 } else { n = n / 2 }\n        steps += 1\n    }\n    steps\n}\n\
+fn bits(n: Int) -> Int {\n    let mut h = 17\n    let mut i = 0\n    while i < n {\n        h = ((h << 5) ^ (h >> 3)) & 16777215 | i\n        h = !h & 65535\n        i += 1\n    }\n    h\n}\n\
+fn roots(n: Int) -> [Float] {\n    let mut out: [Float] = []\n    let mut i = 0\n    while i < n {\n        out.push(sqrt(i as Float) % 1.5 - -(i as Float))\n        i += 1\n    }\n    out\n}\n\
+fn top() -> (Float, Int, Int, [Float]) {\n    let out = (mean([1.5, 2.5, 5.0]), collatz(27), bits(40), roots(4))\n    out\n}\n";
+    let result = run(src, &["mean", "odd", "collatz", "bits", "roots"]);
+    assert!(result.starts_with("(3.0, 111, "), "{result}");
+}
+
+#[test]
+fn every_failure_is_reported_as_the_vm_does() {
+    let cases = [
+        ("9223372036854775807 + n", "integer overflow"),
+        ("0 - 9223372036854775807 - n - n", "integer overflow"),
+        ("9223372036854775807 * (n + 1)", "integer overflow"),
+        ("-(0 - 9223372036854775807 - n)", "integer overflow"),
+        ("n / (n - 1)", "integer division by zero"),
+        ("n % (n - 1)", "integer division by zero"),
+        (
+            "(0 - 9223372036854775807 - n) / (0 - n)",
+            "integer overflow",
+        ),
+        ("(0 - 9223372036854775807 - n) % (0 - n)", "0"),
+        ("n << (n + 63)", "integer overflow"),
+        ("n >> (0 - n)", "integer overflow"),
+        ("xs[n + 1]", "index out of bounds"),
+        ("xs[0 - n]", "index out of bounds"),
+        ("(1e300 * n as Float) as Int", "numeric cast out of range"),
+        (
+            "(0.0 / (n - 1) as Float) as Int",
+            "numeric cast out of range",
+        ),
+        (
+            "(0.0 - 9223372036854775808.0) as Int",
+            "-9223372036854775808",
+        ),
+        ("(0.0 - 7.9) as Int", "-7"),
+    ];
+    for (expr, expected) in cases {
+        // In a loop, and in a function that compiled code calls.
+        let src = format!(
+            "fn f(n: Int, xs: [Int]) -> Int {{\n    let mut v = 0\n    let mut i = 0\n    while i < 1 {{\n        v = {expr}\n        i += 1\n    }}\n    v\n}}\n\
+fn through(n: Int, xs: [Int]) -> Int {{\n    let a = f(n, xs)\n    a\n}}\n\
+fn top() -> Int {{ through(1, [4, 5]) }}\n"
+        );
+        let result = run(&src, &["f", "through"]);
+        assert!(result.contains(expected), "{expr}: {result}");
+        if !expected.ends_with(char::is_numeric) {
+            let frames = [
+                "at f (t.fl:5:9)",
+                "at through (t.fl:11:5)",
+                "at top (t.fl:14:19)",
+            ];
+            for frame in frames {
+                assert!(result.contains(frame), "{expr}: no {frame} in\n{result}");
+            }
+        }
+    }
+}
+
+#[test]
+fn recursion_is_as_deep_as_on_the_vm() {
+    let down = "fn down(n: Int) -> Int { if n == 0 { 0 } else { 1 + down(n - 1) } }\n";
+    let calls = |n: u32| format!("{down}fn top() -> Int {{ down({n}) }}\n");
+    // More than one stack of registers, and of the processor.
+    assert_eq!(run(&calls(9998), &["down"]), "9998");
+    let error = run(&calls(9999), &["down"]);
+    assert!(error.contains("call depth limit exceeded"), "{error}");
+    // Compiled code and the library in turn, on both sides of the limit.
+    for n in [3000, 4000, 6000] {
+        run(
+            &format!(
+                "import collections {{ reduce }}\n\
+fn f(n: Int) -> Int {{ if n <= 0 {{ 0 }} else {{ g(n - 1) + 1 }} }}\n\
+fn g(n: Int) -> Int {{ reduce([n], 0, |a, x| a + f(x)) }}\n\
+fn top() -> Int {{ f({n}) }}\n"
+            ),
+            &[],
+        );
+    }
+}
+
+#[test]
+fn arrays_passed_through_compiled_code_stay_values() {
+    let src = "fn grow(zs: [Int], n: Int) -> [Int] {\n    let mut xs = zs\n    let mut i = 0\n    while i < n {\n        xs.push(i * xs.len())\n        i += 1\n    }\n    xs\n}\n\
+fn rows(n: Int) -> [[Int]] {\n    let mut row: [Int] = []\n    let mut all = [row]\n    let mut i = 0\n    while i < n {\n        row = grow(row, i)\n        let copy = row\n        row.push(copy.len())\n        i += 1\n    }\n    all = [row, grow(row, 1), row]\n    all\n}\n\
+fn sum(rows: [[Int]]) -> Int {\n    let mut s = 0\n    let mut i = 0\n    while i < rows.len() {\n        let row = rows[i]\n        for x in row2(row) { s += x }\n        i += 1\n    }\n    s\n}\n\
+fn row2(row: [Int]) -> [Int] { row }\n\
+fn top() -> ([[Int]], Int) {\n    let all = rows(4)\n    let out = (all, sum(all))\n    out\n}\n";
+    run(src, &["grow", "row2", "sum"]);
+}
+
+#[test]
+fn a_loop_in_a_loop_over_an_array_or_a_map() {
+    let src = "fn pairs(xs: [Int], ys: [Float]) -> Float {\n    let mut s = 0.0\n    for x in xs {\n        for y in ys {\n            if x == 3 { continue }\n            s += x as Float * y\n        }\n        for y in ys { s -= y }\n    }\n    s\n}\n\
+fn entries(m: Map[Int, Int], n: Int) -> Int {\n    let mut s = 0\n    let mut i = 0\n    while i < n {\n        for (k, v) in m { s += k * v }\n        i += 1\n    }\n    s\n}\n\
+fn top() -> (Float, Int) {\n    let mut m: Map[Int, Int] = Map::new()\n    m[2] = 5\n    m[3] = 7\n    let out = (pairs([1, 2, 3, 4], [0.5, 1.5]), entries(m, 3))\n    out\n}\n";
+    assert_eq!(run(src, &["pairs"]), "(6.0, 93)");
+}
+
+#[test]
+fn a_register_lets_go_of_what_it_held() {
+    // `gone` counts instances that ended; when each does is visible.
+    let src = "event Ping\nlet mut heard = 0\n\
+live fn Probe(k: Int) {\n    let mut n = k\n    on Ping { heard += n }\n}\n\
+fn same(p: Probe) -> Probe { p }\n\
+fn count(p: Probe, n: Int) -> Int {\n    let mut kept = p\n    let mut i = 0\n    while i < n {\n        kept = same(kept)\n        let other = kept\n        kept = same(other)\n        i += 1\n    }\n    i\n}\n\
+fn now() -> Int { snap(heard) }\n\
+fn held(k: Int) -> Int {\n    let p = Probe(k)\n    let n = count(p, 5)\n    emit Ping\n    n\n}\n\
+fn top() -> [Int] {\n    let a = held(1)\n    let b = now()\n    emit Ping\n    let c = now()\n    let d = count(Probe(10), 3)\n    emit Ping\n    let out = [a, b, c, d, now()]\n    out\n}\n";
+    // `top` changes `heard`, so each run needs its own program.
+    let vm = top(&mut executor(src, ExecutionMode::Vm));
+    assert_eq!(vm, "[5, 1, 1, 3, 1]");
+    for n in EVERY {
+        flux_jit::native::fail_every(n);
+        let mut jit = executor(src, ExecutionMode::Jit);
+        flux_jit::native::fail_every(0);
+        assert_eq!(top(&mut jit), vm, "every {n}th check fails");
+        assert!(jit.jit_stats().unwrap().native.contains(&"count".into()));
+    }
+}
+
+#[test]
+fn a_function_guessed_wrong_ends_on_the_vm() {
+    // From the code alone, `m[i]` looks like an array's element.
+    let src = "fn pick(m: Map[Int, Int], i: Int) -> Int {\n    let mut s = 0\n    let mut k = 0\n    while k < 2 {\n        s += m[i]\n        k += 1\n    }\n    s\n}\n\
+fn all(m: Map[Int, Int], n: Int) -> Int {\n    let mut s = 0\n    let mut i = 0\n    while i < n {\n        s += pick(m, i % 3)\n        i += 1\n    }\n    s\n}\n\
+fn top() -> Int {\n    let mut m: Map[Int, Int] = Map::new()\n    m[0] = 1\n    m[1] = 20\n    m[2] = 300\n    all(m, 30000)\n}\n";
+    assert_eq!(run(src, &["pick", "all"]), "6420000");
+    let mut jit = executor(src, ExecutionMode::Jit);
+    top(&mut jit);
+    let returns = jit.jit_stats().unwrap().returns;
+    assert!((1000..1100).contains(&returns), "{returns} returns");
+}
+
+#[test]
+fn a_float_is_not_taken_for_an_int_of_another_width() {
+    let src = "fn small(a: Int32, b: Int32) -> Int32 {\n    let mut s = a\n    while s < b { s = s + a }\n    s\n}\n\
+fn half(a: Float32) -> Float32 { a / (2.0 as Float32) }\n\
+fn top() -> (Int32, Float32, Int32) {\n    let out = (small(3 as Int32, 20 as Int32), half(5.0 as Float32), small(7 as Int32, 7 as Int32))\n    out\n}\n";
+    run(src, &[]);
+}
+
+/// Programs of numbers, loops, arrays that are read and pushed to, and calls.
+struct Gen {
+    state: u64,
+    loops: u32,
+}
+
+impl Gen {
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn pick(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn of(&mut self, items: &[&str]) -> String {
+        items[self.pick(items.len() as u64) as usize].to_string()
+    }
+
+    fn int(&mut self, d: u32) -> String {
+        if d == 0 {
+            return match self.pick(9) {
+                0 => "9223372036854775807".into(),
+                1 | 2 => format!("{}", self.pick(9)),
+                _ => self.of(&["a", "b", "x", "y", "i"]),
+            };
+        }
+        let d = d - 1;
+        match self.pick(17) {
+            0..=2 => format!("({} + {})", self.int(d), self.int(d)),
+            3 => format!("({} - {})", self.int(d), self.int(d)),
+            4 => format!("({} * {})", self.int(0), self.int(d)),
+            5 => format!("({} / ({} % 5 + 6))", self.int(d), self.int(d)),
+            6 => format!("({} % {})", self.int(d), self.int(0)),
+            7 => format!("({} / {})", self.int(d), self.int(0)),
+            8 => format!("(-{})", self.int(d)),
+            9 => format!("(({}) as Int)", self.float(d)),
+            10 => {
+                let op = self.of(&["&", "|", "^"]);
+                format!("({} {op} {})", self.int(d), self.int(d))
+            }
+            11 => {
+                let op = self.of(&["<<", ">>"]);
+                format!("({} {op} ({} & 65))", self.int(d), self.int(0))
+            }
+            12 => format!("xs[{} & 3]", self.int(d)),
+            13 => format!("g({}, {}, u, xs)", self.int(d), self.int(0)),
+            14 => {
+                let (c, a, b) = (self.cond(d), self.int(d), self.int(d));
+                format!("(if {c} {{ {a} }} else {{ {b} }})")
+            }
+            15 => "xs.len()".into(),
+            _ => self.int(0),
+        }
+    }
+
+    fn float(&mut self, d: u32) -> String {
+        if d == 0 {
+            return self.of(&["u", "v", "0.5", "3.0", "1e18", "0.0"]);
+        }
+        let d = d - 1;
+        match self.pick(9) {
+            0..=2 => {
+                let op = self.of(&["+", "-", "*", "/", "%"]);
+                format!("({} {op} {})", self.float(d), self.float(d))
+            }
+            3 => format!("(({}) as Float)", self.int(d)),
+            4 => format!("sqrt({})", self.float(d)),
+            5 => format!("(-{})", self.float(d)),
+            6 => format!("h({}, {})", self.float(d), self.int(0)),
+            7 => format!("fs[{} & 1]", self.int(0)),
+            _ => self.float(0),
+        }
+    }
+
+    fn cond(&mut self, d: u32) -> String {
+        let op = self.of(&["<", "<=", ">", ">=", "==", "!="]);
+        if d == 0 {
+            return match self.pick(3) {
+                0 => "t".into(),
+                1 => format!("{} {op} {}", self.int(0), self.int(0)),
+                _ => format!("{} {op} {}", self.float(0), self.float(0)),
+            };
+        }
+        let d = d - 1;
+        match self.pick(6) {
+            0 | 1 => format!("{} {op} {}", self.int(d), self.int(d)),
+            2 => format!("{} {op} {}", self.float(d), self.float(d)),
+            3 => format!("!({})", self.cond(d)),
+            4 => format!("({}) && ({})", self.cond(d), self.cond(d)),
+            _ => format!("({}) || ({})", self.cond(d), self.cond(d)),
+        }
+    }
+
+    fn stmts(&mut self, d: u32, looped: bool) -> String {
+        (0..=self.pick(3)).map(|_| self.stmt(d, looped)).collect()
+    }
+
+    fn stmt(&mut self, d: u32, looped: bool) -> String {
+        let more = d > 0;
+        match self.pick(14) {
+            0..=2 => format!("x = {}\n", self.int(2)),
+            3 => format!("y = {}\n", self.int(2)),
+            4 => format!("u = {}\n", self.float(2)),
+            5 => format!("v = {}\n", self.float(2)),
+            6 => format!("t = {}\n", self.cond(1)),
+            7 => format!("if ys.len() < 40 {{ ys.push({}) }}\n", self.int(1)),
+            8 => "xs = ys\n".into(),
+            9 if more => {
+                let c = self.cond(1);
+                let (a, b) = (self.stmts(d - 1, looped), self.stmts(d - 1, looped));
+                format!("if {c} {{\n{a}}} else {{\n{b}}}\n")
+            }
+            10 | 11 if more => {
+                self.loops += 1;
+                let (n, k) = (self.loops, self.pick(5));
+                let body = self.stmts(d - 1, true);
+                format!("let mut w{n} = 0\nwhile w{n} < {k} {{\nw{n} += 1\n{body}}}\n")
+            }
+            12 if more => {
+                let body = self.stmts(d - 1, true);
+                let from = self.of(&["xs", "ys"]);
+                format!("for q in {from} {{\nx = x & 1023\ny = q\n{body}}}\n")
+            }
+            13 if looped => {
+                let (c, leave) = (self.cond(1), self.of(&["break", "continue"]));
+                format!("if {c} {{ {leave} }}\n")
+            }
+            13 => {
+                let (c, v) = (self.cond(1), self.int(1));
+                format!("if {c} {{ return {v} }}\n")
+            }
+            _ => format!("i = {}\n", self.int(1)),
+        }
+    }
+
+    fn program(&mut self) -> String {
+        let mut function = |name: &str, result: &str| {
+            let body = self.stmts(3, false);
+            let last = self.int(1);
+            let result = result.replace("LAST", &last);
+            format!(
+                "fn {name}(a: Int, b: Int, c: Float, zs: [Int]) -> Int {{\n\
+let mut x = a\nlet mut y = 1\nlet mut i = 0\nlet mut u = c\nlet mut v = 1.5\nlet mut t = a > b\n\
+let mut xs = zs\nlet mut ys = [a, b, 7, 9]\nlet fs = [c, 2.5]\nif depth(b) {{ return a }}\n{body}{result}\n}}\n"
+            )
+        };
+        let f = function("f", "x ^ LAST");
+        let g = function("g", "y - x % 1000");
+        // `g` may call itself: `b` shrinks towards a stop.
+        let g = g
+            .replace("if depth(b)", "if b < 1 || b > 3")
+            .replace("g(", "gg(")
+            .replace("fn gg(", "fn g(");
+        let f = f.replace("if depth(b) { return a }\n", "");
+        let h = self.float(1).replace(['v', 'u'], "p").replace("h(", "k(");
+        let (a, b, c) = (self.pick(7), self.pick(5), self.pick(5));
+        format!(
+            "import math {{ sqrt }}\n\
+fn k(p: Float, a: Int) -> Float {{ if a > 2 {{ p }} else {{ p * 0.5 }} }}\n\
+fn h(p: Float, a: Int) -> Float {{\nlet xs = [1, a, 3, 4]\nlet ys = xs\nlet fs = [p, p]\nlet b = a\nlet x = a\nlet y = 2\nlet i = 1\nlet u = p\nlet t = true\nlet r = {h}\nr\n}}\n\
+fn gg(a: Int, b: Int, c: Float, zs: [Int]) -> Int {{ if b > 0 && b < 4 {{ g(a, b - 1, c, zs) }} else {{ a }} }}\n\
+{g}{f}\
+fn top() -> Int {{ f({a}, {b}, {c}.25, [{a}, 2, 3, {b}, 5]) }}\n"
+        )
+    }
+}
+
+fn seeds(default: u64) -> std::ops::Range<u64> {
+    let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let first = var("FLUX_DIFF_FIRST").unwrap_or(0);
+    first..first + var("FLUX_DIFF_SEEDS").unwrap_or(default)
+}
+
+#[test]
+fn generated_programs() {
+    let (mut compiled, mut errors) = (0, 0);
+    let seeds = seeds(50);
+    let count = seeds.end - seeds.start;
+    for seed in seeds {
+        let mut g = Gen {
+            state: seed,
+            loops: 0,
+        };
+        let src = g.program();
+        // Any number of checks may pass before one fails.
+        let every = [0, 1, 1 + g.pick(6), 1 + g.pick(60), 1 + g.pick(600)];
+        let (result, names) = same(&src, &every);
+        compiled += u64::from(names.iter().any(|n| n == "f"));
+        errors += u64::from(result.contains("error"));
+    }
+    println!("{compiled} of {count} compiled, {errors} errors");
+    if count >= 50 {
+        assert!(compiled > count / 2, "only {compiled} of {count} compiled");
+        let few = count / 10;
+        assert!(errors > few && errors < count - few, "{errors} of {count}");
+    }
+}

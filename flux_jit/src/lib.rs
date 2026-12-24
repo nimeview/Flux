@@ -19,6 +19,7 @@
 mod cache;
 mod compiler;
 mod host;
+pub mod native;
 
 pub use cache::{cache_key, get_or_compile, JIT_CACHE_VERSION};
 pub use compiler::{JitEngine, JitStats, JitTables, SlotLayout};

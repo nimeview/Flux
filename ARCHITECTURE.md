@@ -77,7 +77,11 @@ Statements carry their source location in `StmtBlock.locs`, beside the statement
 
 ## JIT backend (`flux_jit`)
 
-VM remains the default executor. `flux run --jit` (or `FLUX_JIT=1` / `[run] jit = true` in `flux.toml`) enables a hybrid Cranelift path:
+VM remains the default executor. `flux run --jit` (or `FLUX_JIT=1` / `[run] jit = true` in `flux.toml`) enables Cranelift. Two compilers share the work while the first replaces the second.
+
+**From bytecode (`flux_jit::native`).** It compiles `FlatFn`s to code that works on the VM's registers, with no conversion of values. `types.rs` finds which registers hold an `Int`, a `Float`, or a `Bool`, and which may own a value that must be released; those kinds are guesses from the instructions, so `emit.rs` checks each value it takes from memory. Numbers live in processor registers. A failed check, an overflow, an index out of range, or a call too deep writes them back and returns the number of the instruction not yet done; the VM goes on from there (`exec/native.rs`, `run_loop`) and reports the error if there is one. Nothing runs twice. An instruction without machine code is done by the VM one at a time, but a function with one in a loop is not compiled; nor is an `act fn`. A function that went back 1000 times stays on the VM. A new instruction works without a case here: the VM does it. One that writes a register other than `d` needs a case in `types::writes`. Where values lie in memory is measured at start (`flux_value::layout`); if that finds anything unexpected, nothing is compiled. `native::fail_every(n)` makes every `n`th check fail; `flux_cli/tests/native.rs` and `flat_vm.rs` use it to go back to the VM from everywhere.
+
+**From the nested IR (`flux_jit::compiler`).** The older compiler, for what the first leaves:
 
 | IR | JIT strategy |
 |----|----------------|
@@ -89,7 +93,7 @@ VM remains the default executor. `flux run --jit` (or `FLUX_JIT=1` / `[run] jit 
 | `match` on integers and user enums | Native, with bindings as Cranelift variables |
 | Structs, closures, `Option`, `Result`, maps | VM: no tagged form (`vm_fallback` set) |
 
-Native code has no observable effects until it succeeds, so when it fails the result is discarded and the VM runs that entry again, and everything after it (`vm_only`). This makes the error text and trace the VM's, and keeps a failed handler's earlier writes.
+This older code has no observable effects until it succeeds, so when it fails the result is discarded and the VM runs that entry again, and everything after it (`vm_only`). This makes the error text and trace the VM's, and keeps a failed handler's earlier writes.
 
 `flux run --jit --verbose` prints `JitStats` (compiled count, fallback reasons, node names). JIT engines are cached per-thread keyed by `(IR hash, JIT_CACHE_VERSION)`.
 

@@ -1,0 +1,862 @@
+//! Machine code for one function.
+
+use std::collections::HashMap;
+use std::mem::offset_of;
+
+use cranelift::codegen::ir::{BlockArg, FuncRef};
+use cranelift::prelude::types::{F64, I64};
+use cranelift::prelude::*;
+use flux_ir::flat::{Bits, Cmp, FlatFn, FlatProgram, Op, Reg};
+use flux_value::layout::{Layout, DATA, TRUTH};
+
+use super::types::{constant, writes, Facts, Held, Kind};
+use super::{Context, Helpers, DONE, DONE_ON_VM, FAILED};
+
+const REGISTER: i32 = 16;
+/// Every access is aligned, and to registers or living values.
+const PLAIN: MemFlagsData = MemFlagsData::trusted();
+
+pub(super) struct Input<'a> {
+    pub p: &'a FlatProgram,
+    pub f: &'a FlatFn,
+    pub facts: &'a Facts,
+    pub me: usize,
+    pub layout: Layout,
+    pub helpers: Helpers<FuncRef>,
+    pub callees: Vec<Option<FuncRef>>,
+    pub fail_every: u64,
+}
+
+fn is_number(kind: Kind) -> bool {
+    matches!(kind, Kind::Int | Kind::Float)
+}
+
+/// Whether instruction `at` has machine code; `compiled` names the functions
+/// that do.
+fn direct(p: &FlatProgram, f: &FlatFn, facts: &Facts, at: usize, compiled: &[bool]) -> bool {
+    let kind = |r: Reg| facts.kind(at, r);
+    let both = |a: Reg, b: Reg| kind(a) == kind(b);
+    let comparable = |c: Cmp, a: Reg, b: Reg| {
+        both(a, b)
+            && match kind(a) {
+                Kind::Int | Kind::Float => true,
+                Kind::Bool => matches!(c, Cmp::Eq | Cmp::Ne),
+                Kind::Any => false,
+            }
+    };
+    match f.code[at] {
+        Op::Small { .. } | Op::Jump { .. } | Op::Return { .. } => true,
+        Op::Copy { .. } | Op::Take { .. } | Op::Drop { .. } | Op::Len { .. } => true,
+        Op::Array { .. } => true,
+        Op::Const { k, .. } => constant(&p.consts[k as usize]).0 != Kind::Any,
+        Op::Add { a, b, .. }
+        | Op::Sub { a, b, .. }
+        | Op::Mul { a, b, .. }
+        | Op::Div { a, b, .. }
+        | Op::Rem { a, b, .. } => both(a, b) && is_number(kind(a)),
+        Op::AddSmall { a, .. } | Op::SubSmall { a, .. } | Op::BitNot { a, .. } => {
+            kind(a) == Kind::Int
+        }
+        Op::Bits { a, b, .. } => both(a, b) && kind(a) == Kind::Int,
+        Op::Neg { a, .. } => is_number(kind(a)),
+        Op::Not { a, .. } | Op::JumpIf { a, .. } => kind(a) == Kind::Bool,
+        Op::Compare { c, a, b, .. } | Op::JumpCmp { c, a, b, .. } | Op::JumpNot { c, a, b, .. } => {
+            comparable(c, a, b)
+        }
+        Op::JumpCmpSmall { a, .. } | Op::JumpNotSmall { a, .. } => kind(a) == Kind::Int,
+        Op::ToInt { a, .. } | Op::ToFloat { a, .. } => kind(a) != Kind::Any,
+        Op::Sqrt { a, .. } => kind(a) == Kind::Float,
+        Op::Index { a, i, .. } => kind(a) == Kind::Any && kind(i) == Kind::Int,
+        Op::Push { a, v } => kind(a) == Kind::Any && is_number(kind(v)),
+        Op::ForStart { a } => kind(a) == Kind::Any,
+        Op::ForNext { a, .. } => {
+            let [item, _] = facts.written(at);
+            kind(a) == Kind::Any && kind(a + 1) == Kind::Int && item.kind != Kind::Any
+        }
+        Op::Call { f, .. } => compiled[usize::from(f)],
+        _ => false,
+    }
+}
+
+/// Which functions gain from being compiled: those that leave no instruction
+/// in a loop to the VM, or, without a loop, none at all.
+pub(super) fn choose(p: &FlatProgram, facts: &[Option<Facts>]) -> Vec<bool> {
+    let mut chosen: Vec<bool> = facts.iter().map(Option::is_some).collect();
+    chosen.resize(p.fns.len(), false);
+    loop {
+        let gains = |i: usize| {
+            let (Some(f), Some(facts)) = (&p.fns[i], &facts[i]) else {
+                return false;
+            };
+            let loops = facts.looped.contains(&true);
+            (0..f.code.len())
+                .filter(|at| facts.reached(*at) && (facts.looped[*at] || !loops))
+                .all(|at| direct(p, f, facts, at, &chosen))
+        };
+        // A function that is left out may leave out those that call it.
+        let lost: Vec<usize> = (0..facts.len())
+            .filter(|i| chosen[*i] && !gains(*i))
+            .collect();
+        if lost.is_empty() {
+            return chosen;
+        }
+        lost.iter().for_each(|i| chosen[*i] = false);
+    }
+}
+
+/// A place where the VM goes on.
+struct Exit {
+    block: Block,
+    at: usize,
+    /// Registers whose values are in memory already.
+    stored: Vec<Reg>,
+}
+
+struct Emit<'a, 'b> {
+    b: FunctionBuilder<'b>,
+    i: Input<'a>,
+    context: Value,
+    frame: Value,
+    blocks: Vec<Option<Block>>,
+    variables: HashMap<u32, Variable>,
+    exits: Vec<Exit>,
+    compiled: Vec<bool>,
+}
+
+pub(super) fn function(mut b: FunctionBuilder<'_>, i: Input<'_>) {
+    let start = b.create_block();
+    b.append_block_params_for_function_params(start);
+    b.switch_to_block(start);
+    let (context, frame) = (b.block_params(start)[0], b.block_params(start)[1]);
+    let n = i.f.code.len();
+    let mut blocks = vec![None; n];
+    for at in (0..n).filter(|at| i.facts.reached(*at)) {
+        if let Some(to) = i.f.code[at].target() {
+            blocks[to].get_or_insert_with(|| b.create_block());
+        }
+    }
+    blocks[0].get_or_insert_with(|| b.create_block());
+    let compiled = i.callees.iter().map(Option::is_some).collect();
+    let mut e = Emit {
+        b,
+        i,
+        context,
+        frame,
+        blocks,
+        variables: HashMap::new(),
+        exits: Vec::new(),
+        compiled,
+    };
+    e.all();
+    e.b.seal_all_blocks();
+    e.b.finalize();
+}
+
+impl Emit<'_, '_> {
+    fn all(&mut self) {
+        let n = self.i.f.code.len();
+        self.declare();
+        let params: Vec<Reg> = (0..self.i.f.params).collect();
+        for r in params.iter().copied() {
+            let held = self.i.facts.held(0, r);
+            if self.i.facts.live(0, r) && held.kind != Kind::Any {
+                let wrong = self.exit(0, &params);
+                let v = self.load_checked(self.frame, offset(r), held.kind, wrong);
+                self.define(held, v);
+            }
+        }
+        // Whether the code so far goes on to the next instruction.
+        let mut open = true;
+        for at in 0..n {
+            if let Some(block) = self.blocks[at] {
+                if open {
+                    self.jump(block);
+                }
+                self.b.switch_to_block(block);
+            }
+            open = self.i.facts.reached(at);
+            if open {
+                open = self.instruction(at);
+            }
+        }
+        for exit in std::mem::take(&mut self.exits) {
+            self.b.switch_to_block(exit.block);
+            for r in 0..self.i.f.regs {
+                if self.i.facts.live(exit.at, r) && !exit.stored.contains(&r) {
+                    self.store_register(exit.at, r);
+                }
+            }
+            let at = self.word(exit.at as i64);
+            self.b.ins().return_(&[at]);
+        }
+    }
+
+    // ---- variables and registers ----
+
+    /// Declares every variable, with a first value on every path.
+    fn declare(&mut self) {
+        let facts = self.i.facts;
+        let mut held = Vec::new();
+        for at in (0..self.i.f.code.len()).filter(|at| facts.reached(*at)) {
+            held.extend((0..self.i.f.regs).map(|r| facts.held(at, r)));
+            held.extend(facts.written(at));
+        }
+        for h in held {
+            if h.kind == Kind::Any || self.variables.contains_key(&h.variable) {
+                continue;
+            }
+            let (ty, zero) = match h.kind {
+                Kind::Float => (F64, self.b.ins().f64const(0.0)),
+                _ => (I64, self.b.ins().iconst(I64, 0)),
+            };
+            let v = self.b.declare_var(ty);
+            self.b.def_var(v, zero);
+            self.variables.insert(h.variable, v);
+        }
+    }
+
+    fn define(&mut self, held: Held, v: Value) {
+        self.b.def_var(self.variables[&held.variable], v);
+    }
+
+    /// The number or Boolean in register `r` before instruction `at`.
+    fn get(&mut self, at: usize, r: Reg) -> Value {
+        let held = self.i.facts.held(at, r);
+        self.b.use_var(self.variables[&held.variable])
+    }
+
+    /// Writes `v` to register `d` as instruction `at` does.
+    fn set(&mut self, at: usize, d: Reg, kind: Kind, v: Value) {
+        self.release(at, d);
+        let [held, _] = self.i.facts.written(at);
+        if held.kind == Kind::Any {
+            self.store(self.frame, offset(d), kind, v);
+        } else {
+            self.define(held, v);
+        }
+    }
+
+    fn word(&mut self, n: i64) -> Value {
+        self.b.ins().iconst(I64, n)
+    }
+
+    /// The two words of a number or Boolean in memory.
+    fn words(&mut self, kind: Kind, v: Value) -> (Value, Value) {
+        let l = self.i.layout;
+        match kind {
+            Kind::Float => {
+                let bits = self.b.ins().bitcast(I64, MemFlagsData::new(), v);
+                (self.word(l.float64.into()), bits)
+            }
+            Kind::Bool => {
+                let truth = self.b.ins().ishl_imm(v, i64::from(TRUTH) * 8);
+                (self.b.ins().bor_imm(truth, i64::from(l.boolean)), v)
+            }
+            _ => (self.word(l.int64.into()), v),
+        }
+    }
+
+    /// Stores a number or Boolean over a value that owns nothing.
+    fn store(&mut self, to: Value, at: i32, kind: Kind, v: Value) {
+        let (head, _) = self.words(kind, v);
+        self.b.ins().istore16(PLAIN, head, to, at);
+        if kind != Kind::Bool {
+            self.b.ins().store(PLAIN, v, to, at + DATA);
+        }
+    }
+
+    /// Writes register `r` to memory, if it is not there.
+    fn store_register(&mut self, at: usize, r: Reg) {
+        let kind = self.i.facts.kind(at, r);
+        if kind != Kind::Any {
+            let v = self.get(at, r);
+            self.store(self.frame, offset(r), kind, v);
+        }
+    }
+
+    /// The first byte of a value: which variant it is.
+    fn variant(&mut self, from: Value, at: i32) -> Value {
+        self.b.ins().uload8(I64, PLAIN, from, at)
+    }
+
+    /// The number or Boolean in memory; to `wrong` if it is something else.
+    fn load_checked(&mut self, from: Value, at: i32, kind: Kind, wrong: Block) -> Value {
+        let l = self.i.layout;
+        if kind == Kind::Bool {
+            let head = self.variant(from, at);
+            let other = (self.b.ins()).icmp_imm(IntCC::NotEqual, head, i64::from(l.boolean));
+            self.check(other, wrong);
+            return self.b.ins().uload8(I64, PLAIN, from, at + TRUTH);
+        }
+        let (want, ty) = match kind {
+            Kind::Float => (l.float64, F64),
+            _ => (l.int64, I64),
+        };
+        let head = self.b.ins().uload16(I64, PLAIN, from, at);
+        let other = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::NotEqual, head, i64::from(want));
+        self.check(other, wrong);
+        self.b.ins().load(ty, PLAIN, from, at + DATA)
+    }
+
+    fn address(&mut self, r: Reg) -> Value {
+        self.b.ins().iadd_imm(self.frame, i64::from(offset(r)))
+    }
+
+    /// Releases what register `r` holds before instruction `at`.
+    fn release(&mut self, at: usize, r: Reg) {
+        if !self.i.facts.owns(at, r) {
+            return;
+        }
+        let head = self.variant(self.frame, offset(r));
+        let unit = i64::from(self.i.layout.unit);
+        let owns = (self.b.ins()).icmp_imm(IntCC::UnsignedGreaterThan, head, unit);
+        let after = self.b.create_block();
+        self.unlikely(owns, |e| {
+            let address = e.address(r);
+            e.b.ins().call(e.i.helpers.release, &[address]);
+            e.jump(after);
+        });
+        self.jump(after);
+        self.b.switch_to_block(after);
+    }
+
+    /// Moves register `a`, whatever it holds, to `d`.
+    fn take(&mut self, at: usize, d: Reg, a: Reg) {
+        if d == a {
+            return;
+        }
+        self.release(at, d);
+        for half in [0, DATA] {
+            let word = (self.b.ins()).load(I64, PLAIN, self.frame, offset(a) + half);
+            (self.b.ins()).store(PLAIN, word, self.frame, offset(d) + half);
+        }
+        let unit = self.word(self.i.layout.unit.into());
+        self.b.ins().istore8(PLAIN, unit, self.frame, offset(a));
+    }
+
+    // ---- control ----
+
+    fn jump(&mut self, to: Block) {
+        self.b.ins().jump(to, &[]);
+    }
+
+    fn branch(&mut self, when: Value, to: Block, other: Block) {
+        let none: &[BlockArg] = &[];
+        self.b.ins().brif(when, to, none, other, none);
+    }
+
+    /// Runs `then` out of the way when `when`; it must not come back here.
+    fn unlikely(&mut self, when: Value, then: impl FnOnce(&mut Self)) {
+        let (cold, go) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(cold);
+        self.branch(when, cold, go);
+        self.b.switch_to_block(cold);
+        then(self);
+        self.b.switch_to_block(go);
+    }
+
+    /// Goes to `wrong` when `failed`.
+    fn check(&mut self, mut failed: Value, wrong: Block) {
+        if self.i.fail_every > 0 {
+            let at = offset_of!(Context, countdown) as i32;
+            let left = self.b.ins().load(I64, PLAIN, self.context, at);
+            let left = self.b.ins().iadd_imm(left, -1);
+            self.b.ins().store(PLAIN, left, self.context, at);
+            let now = self.b.ins().icmp_imm(IntCC::Equal, left, 0);
+            failed = self.b.ins().bor(failed, now);
+        }
+        let go = self.b.create_block();
+        self.branch(failed, wrong, go);
+        self.b.switch_to_block(go);
+    }
+
+    /// Where the VM goes on at `at`; `stored` are up to date in memory.
+    fn exit(&mut self, at: usize, stored: &[Reg]) -> Block {
+        let same = |e: &&Exit| e.at == at && e.stored == stored;
+        if let Some(known) = self.exits.iter().find(same) {
+            return known.block;
+        }
+        let block = self.b.create_block();
+        self.b.set_cold_block(block);
+        self.exits.push(Exit {
+            block,
+            at,
+            stored: stored.to_vec(),
+        });
+        block
+    }
+
+    fn fail(&mut self) {
+        let failed = self.word(FAILED);
+        self.b.ins().return_(&[failed]);
+    }
+
+    fn call(&mut self, f: FuncRef, args: &[Value]) -> Value {
+        let call = self.b.ins().call(f, args);
+        self.b.inst_results(call)[0]
+    }
+
+    // ---- instructions ----
+
+    fn compare(&mut self, c: Cmp, kind: Kind, a: Value, b: Value) -> Value {
+        if kind == Kind::Float {
+            // With NaN every one but `!=` is false.
+            let c = match c {
+                Cmp::Eq => FloatCC::Equal,
+                Cmp::Ne => FloatCC::NotEqual,
+                Cmp::Lt => FloatCC::LessThan,
+                Cmp::Le => FloatCC::LessThanOrEqual,
+                Cmp::Gt => FloatCC::GreaterThan,
+                Cmp::Ge => FloatCC::GreaterThanOrEqual,
+            };
+            return self.b.ins().fcmp(c, a, b);
+        }
+        let c = match c {
+            Cmp::Eq => IntCC::Equal,
+            Cmp::Ne => IntCC::NotEqual,
+            Cmp::Lt => IntCC::SignedLessThan,
+            Cmp::Le => IntCC::SignedLessThanOrEqual,
+            Cmp::Gt => IntCC::SignedGreaterThan,
+            Cmp::Ge => IntCC::SignedGreaterThanOrEqual,
+        };
+        self.b.ins().icmp(c, a, b)
+    }
+
+    /// Jumps to instruction `to` if `v` is `when`, else goes on.
+    fn jump_if(&mut self, v: Value, when: bool, to: u16) {
+        let go = self.b.create_block();
+        if let Some(to) = self.blocks[usize::from(to)] {
+            if when {
+                self.branch(v, to, go);
+            } else {
+                self.branch(v, go, to);
+            }
+        }
+        self.b.switch_to_block(go);
+    }
+
+    fn whole(&mut self, at: usize, op: Op, a: Value, b: Value) -> Value {
+        let wrong = self.exit(at, &[]);
+        let (v, over) = match op {
+            Op::Add { .. } | Op::AddSmall { .. } => self.b.ins().sadd_overflow(a, b),
+            Op::Sub { .. } | Op::SubSmall { .. } | Op::Neg { .. } => {
+                self.b.ins().ssub_overflow(a, b)
+            }
+            Op::Mul { .. } => self.b.ins().smul_overflow(a, b),
+            _ => {
+                // The processor traps on both of these.
+                let zero = self.b.ins().icmp_imm(IntCC::Equal, b, 0);
+                self.check(zero, wrong);
+                let least = self.b.ins().icmp_imm(IntCC::Equal, a, i64::MIN);
+                let minus = self.b.ins().icmp_imm(IntCC::Equal, b, -1);
+                let over = self.b.ins().band(least, minus);
+                self.check(over, wrong);
+                return if matches!(op, Op::Div { .. }) {
+                    self.b.ins().sdiv(a, b)
+                } else {
+                    self.b.ins().srem(a, b)
+                };
+            }
+        };
+        self.check(over, wrong);
+        v
+    }
+
+    fn real(&mut self, op: Op, a: Value, b: Value) -> Value {
+        match op {
+            Op::Add { .. } => self.b.ins().fadd(a, b),
+            Op::Sub { .. } => self.b.ins().fsub(a, b),
+            Op::Mul { .. } => self.b.ins().fmul(a, b),
+            Op::Div { .. } => self.b.ins().fdiv(a, b),
+            _ => self.call(self.i.helpers.float_rem, &[a, b]),
+        }
+    }
+
+    /// The pointer of the array in register `a`; to `wrong` if there is none.
+    fn array(&mut self, a: Reg, wrong: Block) -> Value {
+        let head = self.variant(self.frame, offset(a));
+        let array = i64::from(self.i.layout.array);
+        let other = self.b.ins().icmp_imm(IntCC::NotEqual, head, array);
+        self.check(other, wrong);
+        (self.b.ins()).load(I64, PLAIN, self.frame, offset(a) + DATA)
+    }
+
+    /// The address of element `i`, which exists.
+    fn element(&mut self, array: Value, i: Value) -> Value {
+        let items = (self.b.ins()).load(I64, PLAIN, array, self.i.layout.items);
+        let at = self.b.ins().imul_imm(i, i64::from(REGISTER));
+        self.b.ins().iadd(items, at)
+    }
+
+    /// Emits instruction `at`; whether the code goes on to the next one.
+    fn instruction(&mut self, at: usize) -> bool {
+        let (p, f, facts) = (self.i.p, self.i.f, self.i.facts);
+        let op = f.code[at];
+        if !direct(p, f, facts, at, &self.compiled) {
+            self.step(at);
+            return true;
+        }
+        let kind = |r: Reg| facts.kind(at, r);
+        match op {
+            Op::Small { d, k } => {
+                let v = self.word(k.into());
+                self.set(at, d, Kind::Int, v);
+            }
+            Op::Const { d, k } => {
+                let (kind, bits) = constant(&p.consts[k as usize]);
+                let v = match kind {
+                    Kind::Float => self.b.ins().f64const(f64::from_bits(bits)),
+                    _ => self.word(bits as i64),
+                };
+                self.set(at, d, kind, v);
+            }
+            Op::Copy { d, a } | Op::Take { d, a } if kind(a) != Kind::Any => {
+                let v = self.get(at, a);
+                self.set(at, d, kind(a), v);
+            }
+            Op::Take { d, a } => self.take(at, d, a),
+            Op::Copy { d, a } => {
+                let (to, from) = (self.address(d), self.address(a));
+                self.b.ins().call(self.i.helpers.copy, &[to, from]);
+            }
+            Op::Drop { a, n } => {
+                for r in (a..a + n).filter(|r| facts.owns(at, *r)) {
+                    self.release(at, r);
+                }
+            }
+            Op::Add { d, a, b }
+            | Op::Sub { d, a, b }
+            | Op::Mul { d, a, b }
+            | Op::Div { d, a, b }
+            | Op::Rem { d, a, b } => {
+                let (x, y) = (self.get(at, a), self.get(at, b));
+                let v = if kind(a) == Kind::Int {
+                    self.whole(at, op, x, y)
+                } else {
+                    self.real(op, x, y)
+                };
+                self.set(at, d, kind(a), v);
+            }
+            Op::AddSmall { d, a, k } | Op::SubSmall { d, a, k } => {
+                let (x, y) = (self.get(at, a), self.word(k.into()));
+                let v = self.whole(at, op, x, y);
+                self.set(at, d, Kind::Int, v);
+            }
+            Op::Neg { d, a } => {
+                let x = self.get(at, a);
+                let v = if kind(a) == Kind::Int {
+                    let zero = self.word(0);
+                    self.whole(at, op, zero, x)
+                } else {
+                    self.b.ins().fneg(x)
+                };
+                self.set(at, d, kind(a), v);
+            }
+            Op::Not { d, a } => {
+                let x = self.get(at, a);
+                let v = self.b.ins().bxor_imm(x, 1);
+                self.set(at, d, Kind::Bool, v);
+            }
+            Op::BitNot { d, a } => {
+                let x = self.get(at, a);
+                let v = self.b.ins().bnot(x);
+                self.set(at, d, Kind::Int, v);
+            }
+            Op::Bits { op, d, a, b } => {
+                let (x, y) = (self.get(at, a), self.get(at, b));
+                if matches!(op, Bits::Shl | Bits::Shr) {
+                    let wrong = self.exit(at, &[]);
+                    let far = (self.b.ins()).icmp_imm(IntCC::UnsignedGreaterThan, y, 63);
+                    self.check(far, wrong);
+                }
+                let v = match op {
+                    Bits::And => self.b.ins().band(x, y),
+                    Bits::Or => self.b.ins().bor(x, y),
+                    Bits::Xor => self.b.ins().bxor(x, y),
+                    Bits::Shl => self.b.ins().ishl(x, y),
+                    Bits::Shr => self.b.ins().sshr(x, y),
+                };
+                self.set(at, d, Kind::Int, v);
+            }
+            Op::Compare { c, d, a, b } => {
+                let (x, y) = (self.get(at, a), self.get(at, b));
+                let v = self.compare(c, kind(a), x, y);
+                let v = self.b.ins().uextend(I64, v);
+                self.set(at, d, Kind::Bool, v);
+            }
+            Op::ToInt { d, a } => {
+                let mut v = self.get(at, a);
+                if kind(a) == Kind::Float {
+                    // The least `Int64` is left to the VM too.
+                    let wrong = self.exit(at, &[]);
+                    let size = self.b.ins().fabs(v);
+                    let limit = self.b.ins().f64const(9_223_372_036_854_775_808.0);
+                    let c = FloatCC::UnorderedOrGreaterThanOrEqual;
+                    let far = self.b.ins().fcmp(c, size, limit);
+                    self.check(far, wrong);
+                    v = self.b.ins().fcvt_to_sint_sat(I64, v);
+                }
+                self.set(at, d, Kind::Int, v);
+            }
+            Op::ToFloat { d, a } => {
+                let mut v = self.get(at, a);
+                if kind(a) != Kind::Float {
+                    v = self.b.ins().fcvt_from_sint(F64, v);
+                }
+                self.set(at, d, Kind::Float, v);
+            }
+            Op::Sqrt { d, a } => {
+                let x = self.get(at, a);
+                let v = self.b.ins().sqrt(x);
+                self.set(at, d, Kind::Float, v);
+            }
+            Op::Jump { t } => {
+                if let Some(to) = self.blocks[t as usize] {
+                    self.jump(to);
+                }
+                return false;
+            }
+            Op::JumpIf { when, a, t } => {
+                let x = self.get(at, a);
+                self.jump_if(x, when, t);
+            }
+            Op::JumpCmp { c, a, b, t } | Op::JumpNot { c, a, b, t } => {
+                let (x, y) = (self.get(at, a), self.get(at, b));
+                let v = self.compare(c, kind(a), x, y);
+                self.jump_if(v, matches!(op, Op::JumpCmp { .. }), t);
+            }
+            Op::JumpCmpSmall { c, a, k, t } | Op::JumpNotSmall { c, a, k, t } => {
+                let (x, y) = (self.get(at, a), self.word(k.into()));
+                let v = self.compare(c, Kind::Int, x, y);
+                self.jump_if(v, matches!(op, Op::JumpCmpSmall { .. }), t);
+            }
+            Op::Len { d, a } => {
+                let wrong = self.exit(at, &[]);
+                let array = self.array(a, wrong);
+                let n = (self.b.ins()).load(I64, PLAIN, array, self.i.layout.len);
+                self.set(at, d, Kind::Int, n);
+            }
+            Op::Index { d, a, i } => {
+                let wrong = self.exit(at, &[]);
+                let array = self.array(a, wrong);
+                let i = self.get(at, i);
+                let n = (self.b.ins()).load(I64, PLAIN, array, self.i.layout.len);
+                // Below zero counts as far above.
+                let c = IntCC::UnsignedGreaterThanOrEqual;
+                let none = self.b.ins().icmp(c, i, n);
+                self.check(none, wrong);
+                let from = self.element(array, i);
+                let [held, _] = facts.written(at);
+                if held.kind == Kind::Any {
+                    let to = self.address(d);
+                    self.b.ins().call(self.i.helpers.copy, &[to, from]);
+                } else {
+                    let v = self.load_checked(from, 0, held.kind, wrong);
+                    self.set(at, d, held.kind, v);
+                }
+            }
+            Op::Array { d, a, n } => {
+                (a..a + n).for_each(|r| self.store_register(at, r));
+                let (to, from) = (self.address(d), self.address(a));
+                let n = self.word(n.into());
+                self.b.ins().call(self.i.helpers.array, &[to, from, n]);
+            }
+            Op::Push { a, v } => {
+                let wrong = self.exit(at, &[]);
+                let x = self.get(at, v);
+                let (head, bits) = self.words(kind(v), x);
+                let to = self.address(a);
+                let refused = self.call(self.i.helpers.push, &[to, head, bits]);
+                // Not a `check`: it has been done.
+                let go = self.b.create_block();
+                self.branch(refused, wrong, go);
+                self.b.switch_to_block(go);
+            }
+            Op::ForStart { a } => {
+                // The VM makes an array of anything else.
+                let wrong = self.exit(at, &[]);
+                self.array(a, wrong);
+                self.release(at, a + 1);
+                let zero = self.word(0);
+                let [_, position] = facts.written(at);
+                if position.kind == Kind::Any {
+                    self.store(self.frame, offset(a + 1), Kind::Int, zero);
+                } else {
+                    self.define(position, zero);
+                }
+            }
+            Op::ForNext { d, a, t } => {
+                let wrong = self.exit(at, &[]);
+                let array = self.array(a, wrong);
+                let i = self.get(at, a + 1);
+                let n = (self.b.ins()).load(I64, PLAIN, array, self.i.layout.len);
+                let left = self.b.ins().icmp(IntCC::UnsignedLessThan, i, n);
+                let (next, after) = (self.b.create_block(), self.b.create_block());
+                self.branch(left, next, after);
+                self.b.switch_to_block(next);
+                let from = self.element(array, i);
+                let [item, position] = facts.written(at);
+                let v = self.load_checked(from, 0, item.kind, wrong);
+                self.set(at, d, item.kind, v);
+                let i = self.b.ins().iadd_imm(i, 1);
+                self.define(position, i);
+                if let Some(to) = self.blocks[usize::from(t)] {
+                    self.jump(to);
+                }
+                self.b.switch_to_block(after);
+            }
+            Op::Call { d, a, f } => self.call_function(at, d, a, usize::from(f)),
+            Op::Return { a } => {
+                self.return_value(at, a);
+                return false;
+            }
+            // `direct` lets nothing else through.
+            _ => self.step(at),
+        }
+        true
+    }
+
+    /// Lets the VM do the instruction.
+    fn step(&mut self, at: usize) {
+        let (p, f) = (self.i.p, self.i.f);
+        let op = f.code[at];
+        op.reads(f, p, |r| self.store_register(at, r));
+        let (me, here) = (self.word(self.i.me as i64), self.word(at as i64));
+        let next = self.call(self.i.helpers.step, &[self.context, self.frame, me, here]);
+        let failed = self.b.ins().icmp_imm(IntCC::Equal, next, FAILED);
+        self.unlikely(failed, Self::fail);
+        if let Some(to) = op.target() {
+            let jumped = self.b.ins().icmp_imm(IntCC::Equal, next, to as i64);
+            let (jump, go) = (self.b.create_block(), self.b.create_block());
+            self.branch(jumped, jump, go);
+            self.b.switch_to_block(jump);
+            self.written_by_vm(at, to, true);
+            if let Some(to) = self.blocks[to] {
+                self.jump(to);
+            }
+            self.b.switch_to_block(go);
+        }
+        self.written_by_vm(at, at + 1, false);
+    }
+
+    /// Takes what the VM wrote at `at` out of memory; `to` runs next.
+    fn written_by_vm(&mut self, at: usize, to: usize, jumped: bool) {
+        let stored: Vec<Reg> = writes(&self.i.f.code[at], jumped).collect();
+        for (r, held) in stored.iter().zip(self.i.facts.written(at)) {
+            if held.kind != Kind::Any && self.i.facts.live(to, *r) {
+                let wrong = self.exit(to, &stored);
+                let v = self.load_checked(self.frame, offset(*r), held.kind, wrong);
+                self.define(held, v);
+            }
+        }
+    }
+
+    fn call_function(&mut self, at: usize, d: Reg, a: Reg, callee: usize) {
+        let (Some(target), Some(f)) = (self.i.callees[callee], &self.i.p.fns[callee]) else {
+            return self.step(at);
+        };
+        let helpers = self.i.helpers;
+        // The VM reports calls that are too deep.
+        let wrong = self.exit(at, &[]);
+        let depth_at = offset_of!(Context, depth) as i32;
+        let depth_at = (self.b.ins()).load(I64, PLAIN, self.context, depth_at);
+        let depth = self.b.ins().load(I64, PLAIN, depth_at, 0);
+        let most = flux_value::MAX_CALL_DEPTH as i64;
+        let deep = (self.b.ins()).icmp_imm(IntCC::UnsignedGreaterThanOrEqual, depth, most);
+        self.check(deep, wrong);
+        for r in a..a + f.params {
+            self.store_register(at, r);
+        }
+        let deeper = self.b.ins().iadd_imm(depth, 1);
+        self.b.ins().store(PLAIN, deeper, depth_at, 0);
+
+        // Out of registers or native stack: the host has more.
+        let frame = self.address(a);
+        let last = (self.b.ins()).iadd_imm(frame, i64::from(f.regs) * i64::from(REGISTER));
+        let end = offset_of!(Context, end) as i32;
+        let end = self.b.ins().load(I64, PLAIN, self.context, end);
+        let long = self.b.ins().icmp(IntCC::UnsignedGreaterThan, last, end);
+        let stack = self.b.ins().get_stack_pointer(I64);
+        let limit = offset_of!(Context, stack_limit) as i32;
+        let limit = self.b.ins().load(I64, PLAIN, self.context, limit);
+        let low = self.b.ins().icmp(IntCC::UnsignedLessThan, stack, limit);
+        let more = self.b.ins().bor(long, low);
+        let called = self.b.create_block();
+        self.b.append_block_param(called, I64);
+        let number = self.word(callee as i64);
+        self.unlikely(more, |e| {
+            let status = e.call(helpers.call, &[e.context, frame, number]);
+            e.b.ins().jump(called, &[BlockArg::Value(status)]);
+        });
+        let status = self.call(target, &[self.context, frame]);
+        self.b.ins().jump(called, &[BlockArg::Value(status)]);
+        self.b.switch_to_block(called);
+        let status = self.b.block_params(called)[0];
+        self.b.ins().store(PLAIN, depth, depth_at, 0);
+
+        // The result is in `a`; when it is moved but not what was expected,
+        // or the callee does better on the VM, the VM goes on.
+        let next = at + 1;
+        let (done, leave) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(leave);
+        let other = self.b.ins().icmp_imm(IntCC::NotEqual, status, DONE);
+        self.unlikely(other, |e| {
+            let fail = |e: &mut Self| {
+                let (me, next) = (e.word(e.i.me as i64), e.word(next as i64));
+                e.b.ins().call(helpers.trace, &[e.context, me, next]);
+                e.fail();
+            };
+            let failed = e.b.ins().icmp_imm(IntCC::Equal, status, FAILED);
+            e.unlikely(failed, fail);
+            let status = e.call(helpers.finish, &[e.context, frame, number, status]);
+            let failed = e.b.ins().icmp_imm(IntCC::Equal, status, FAILED);
+            e.unlikely(failed, fail);
+            let on_vm = e.b.ins().icmp_imm(IntCC::Equal, status, DONE_ON_VM);
+            e.branch(on_vm, leave, done);
+        });
+        self.jump(done);
+
+        self.b.switch_to_block(leave);
+        self.take(at, d, a);
+        let exit = self.exit(next, &[d]);
+        self.jump(exit);
+
+        self.b.switch_to_block(done);
+        let [held, _] = self.i.facts.written(at);
+        if held.kind == Kind::Any {
+            self.take(at, d, a);
+        } else {
+            let v = self.load_checked(self.frame, offset(a), held.kind, leave);
+            self.set(at, d, held.kind, v);
+        }
+    }
+
+    fn return_value(&mut self, at: usize, a: Reg) {
+        let kind = self.i.facts.kind(at, a);
+        let words = if kind == Kind::Any {
+            // It outlives the locals, of which it may be one.
+            let load = |e: &mut Self, half| (e.b.ins()).load(I64, PLAIN, e.frame, offset(a) + half);
+            let words = (load(self, 0), load(self, DATA));
+            let unit = self.word(self.i.layout.unit.into());
+            self.b.ins().istore8(PLAIN, unit, self.frame, offset(a));
+            words
+        } else {
+            let v = self.get(at, a);
+            self.words(kind, v)
+        };
+        for r in &self.i.f.release {
+            self.release(at, *r);
+        }
+        self.b.ins().store(PLAIN, words.0, self.frame, 0);
+        self.b.ins().store(PLAIN, words.1, self.frame, DATA);
+        let done = self.word(DONE);
+        self.b.ins().return_(&[done]);
+    }
+}
+
+fn offset(r: Reg) -> i32 {
+    i32::from(r) * REGISTER
+}

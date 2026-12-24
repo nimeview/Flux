@@ -216,6 +216,11 @@ pub struct JitStats {
     pub fallback: usize,
     pub reasons: HashMap<String, usize>,
     pub fallback_nodes: Vec<String>,
+    /// Functions whose bytecode is compiled ([`crate::native`]), which come
+    /// before the ones above.
+    pub native: Vec<String>,
+    /// How often those went back to the VM.
+    pub returns: u64,
 }
 
 pub struct JitEngine {
@@ -627,6 +632,8 @@ impl JitEngine {
             fallback: self.vm_fallback.len(),
             reasons: self.fallback_reasons.clone(),
             fallback_nodes: self.vm_fallback.iter().cloned().collect(),
+            native: Vec::new(),
+            returns: 0,
         }
     }
 

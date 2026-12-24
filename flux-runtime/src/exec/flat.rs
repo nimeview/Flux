@@ -14,6 +14,7 @@ use std::sync::Arc;
 use flux_ir::flat::{self, Bits, Cmp, FlatFn, Op, Shape, Step, Variant, Wrap};
 use flux_value::{ArithError, BitOp, Fields, FloatWidth, IntWidth, Name, NumOp, Payload};
 
+use super::native::Compiled;
 use super::place::{self, Key};
 use super::values::{
     display_fn_name, extract_variant_payload, index_value, to_runtime, variant_tag_eq,
@@ -52,6 +53,8 @@ enum Way {
     Act,
     /// Both.
     NativeAct,
+    /// Its bytecode is compiled: see [`Compiled`].
+    Compiled,
 }
 
 impl FlatCode {
@@ -59,17 +62,8 @@ impl FlatCode {
         program: &flux_ir::CompiledProgram,
         functions: Vec<Arc<Function>>,
         native: Vec<bool>,
-    ) -> Result<Self, ExecutorError> {
-        let ways = functions
-            .iter()
-            .zip(native)
-            .map(|(f, native)| match (native, f.act) {
-                (false, false) => Way::Here,
-                (true, false) => Way::Native,
-                (false, true) => Way::Act,
-                (true, true) => Way::NativeAct,
-            })
-            .collect();
+        jit: bool,
+    ) -> Result<(Self, Compiled), ExecutorError> {
         // It recurses over expressions, which can nest deeply.
         let flat = stacker::maybe_grow(16 << 20, 64 << 20, || flat::compile(program));
         let flat = flat.map_err(|refused| {
@@ -83,6 +77,25 @@ impl FlatCode {
         for f in flat.fns.iter().flatten() {
             flat::verify(f, &flat).map_err(ExecutorError::Invalid)?;
         }
+        // An `act fn` needs more than a call.
+        let wanted: Vec<bool> = functions.iter().map(|f| jit && !f.act).collect();
+        let compiled = if jit {
+            Compiled::new(&flat, &wanted)
+        } else {
+            Compiled::default()
+        };
+        let ways = functions
+            .iter()
+            .zip(native)
+            .enumerate()
+            .map(|(i, (f, native))| match (native, f.act) {
+                _ if compiled.has(i) => Way::Compiled,
+                (false, false) => Way::Here,
+                (true, false) => Way::Native,
+                (false, true) => Way::Act,
+                (true, true) => Way::NativeAct,
+            })
+            .collect();
         let names = |f: &Option<FlatFn>| {
             f.iter()
                 .flat_map(|f| &f.names)
@@ -90,7 +103,7 @@ impl FlatCode {
                 .collect()
         };
         let unit = |v: &Variant| RuntimeValue::user_enum(v.type_name, v.name, Payload::None);
-        Ok(Self {
+        let code = Self {
             library: flat.fns.iter().map(names).collect(),
             fns: flat.fns,
             consts: flat.consts.iter().map(to_runtime).collect(),
@@ -100,7 +113,19 @@ impl FlatCode {
             functions,
             ways,
             bodies: flat.bodies,
-        })
+        };
+        Ok((code, compiled))
+    }
+
+    /// How many registers function `index` has.
+    #[cfg(feature = "jit")]
+    pub(super) fn regs(&self, index: usize) -> usize {
+        self.fns[index].as_ref().map_or(0, |f| f.regs.into())
+    }
+
+    #[cfg(feature = "jit")]
+    pub(super) fn params(&self, index: usize) -> usize {
+        self.fns[index].as_ref().map_or(0, |f| f.params.into())
     }
 
     pub(super) fn bodies(&self) -> &flat::Bodies {
@@ -126,8 +151,22 @@ struct Frame {
 #[derive(Default)]
 pub(super) struct FlatStack {
     /// Between runs no register holds a shared value.
-    regs: Vec<RuntimeValue>,
+    pub(super) regs: Vec<RuntimeValue>,
     frames: Vec<Frame>,
+    /// After a run of one instruction: the number of the next.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(super) next: usize,
+}
+
+#[cfg(feature = "jit")]
+impl FlatStack {
+    /// Exchanges the first registers with `values`.
+    pub(super) fn swap(&mut self, values: &mut [RuntimeValue]) {
+        if self.regs.len() < values.len() {
+            self.regs.resize(values.len(), RuntimeValue::Unit);
+        }
+        self.regs[..values.len()].swap_with_slice(values);
+    }
 }
 
 #[inline(always)]
@@ -442,7 +481,11 @@ impl Executor {
     /// has counted the call; `args` are as many as its parameters.
     pub(super) fn run_flat(&mut self, index: usize, args: &[RuntimeValue]) -> RuntimeValue {
         let mut stack = self.flat_stacks.pop().unwrap_or_default();
-        let value = self.run_flat_on(&mut stack, index, args, &[]);
+        let value = if self.compiled.takes(index) {
+            self.run_compiled_on(&mut stack, index, args, &[])
+        } else {
+            self.run_flat_on(&mut stack, index, args, &[])
+        };
         self.keep_flat_stack(stack);
         value
     }
@@ -463,6 +506,7 @@ impl Executor {
             Way::Native => self.vm_only,
             Way::Act => self.in_batch(),
             Way::NativeAct => self.vm_only && self.in_batch(),
+            Way::Compiled => !self.compiled.takes(callee),
         }
     }
 
@@ -563,6 +607,45 @@ impl Executor {
         Some(self.graph.get(id))
     }
 
+    /// Runs compiled function `index` on registers of the caller's; `more`
+    /// are arguments that follow `args`.
+    pub(super) fn run_compiled_on(
+        &mut self,
+        stack: &mut FlatStack,
+        index: usize,
+        args: &[RuntimeValue],
+        more: &[RuntimeValue],
+    ) -> RuntimeValue {
+        let regs = &mut stack.regs;
+        if regs.len() < args.len() + more.len() {
+            regs.resize(args.len() + more.len(), RuntimeValue::Unit);
+        }
+        load(regs, 0, args);
+        load(regs, args.len(), more);
+        self.run_compiled(regs, 0, index).unwrap_or_else(|| {
+            regs.clear();
+            RuntimeValue::Unit
+        })
+    }
+
+    /// Adds function `function`, which runs or called at instruction
+    /// `next - 1`, to the trace of the current error.
+    pub(super) fn name_frame(&mut self, function: usize, next: usize) {
+        let code = Arc::clone(&self.flat);
+        let Some(f) = &code.fns[function] else {
+            return;
+        };
+        if let Some(err) = &mut self.trap {
+            if err.pending_loc.is_none() {
+                err.pending_loc = f.locs[next - 1];
+            }
+        }
+        // Whoever started another body names it.
+        if function < code.functions.len() {
+            self.push_trace_frame(display_fn_name(&f.name), None);
+        }
+    }
+
     /// [`Self::run_flat`] on registers of the caller's; `more` are arguments
     /// that follow `args`.
     pub(super) fn run_flat_on(
@@ -572,9 +655,23 @@ impl Executor {
         args: &[RuntimeValue],
         more: &[RuntimeValue],
     ) -> RuntimeValue {
+        self.run_loop::<false>(stack, index, 0, args, more)
+    }
+
+    /// Runs from instruction `start` on, whose registers are set when it is
+    /// not the first. With `SINGLE`, does that one instruction, with all it
+    /// calls, and leaves the number of the next in `stack`.
+    pub(super) fn run_loop<const SINGLE: bool>(
+        &mut self,
+        stack: &mut FlatStack,
+        index: usize,
+        start: usize,
+        args: &[RuntimeValue],
+        more: &[RuntimeValue],
+    ) -> RuntimeValue {
         let code = Arc::clone(&self.flat);
         let code = &*code;
-        let FlatStack { regs, frames } = stack;
+        let FlatStack { regs, frames, next } = stack;
         let Some(mut f) = code.fns[index].as_ref() else {
             return RuntimeValue::Unit;
         };
@@ -589,7 +686,9 @@ impl Executor {
         // moved; between those points nothing else touches `regs`.
         let mut frame = regs.as_mut_ptr();
         // The next instruction.
-        let mut ip = f.code.as_ptr();
+        // SAFETY: `start` is 0 or an instruction compiled code came to.
+        let mut ip = unsafe { f.code.as_ptr().add(start) };
+        let mut done = false;
 
         // SAFETY (both): `verify` bounds every register by `f.regs` and every
         // jump by `f.code`, the last instruction does not fall through, and
@@ -847,6 +946,13 @@ impl Executor {
         }
 
         loop {
+            if SINGLE {
+                if done && frames.is_empty() {
+                    *next = pc!();
+                    return RuntimeValue::Unit;
+                }
+                done = true;
+            }
             // SAFETY: see above.
             let op = unsafe { &*ip };
             // At most one past the end.
@@ -1174,6 +1280,20 @@ impl Executor {
                             }
                             enter!(callee, next, a, d);
                         }
+                        Some(_) if code.ways[callee] == Way::Compiled => {
+                            if self.call_depth >= flux_value::MAX_CALL_DEPTH {
+                                fail!(ArithError::CallDepthExceeded)
+                            }
+                            self.call_depth += 1;
+                            let result = self.run_compiled(regs, base + usize::from(a), callee);
+                            self.call_depth -= 1;
+                            // SAFETY: as in `enter`; `regs` may have moved.
+                            frame = unsafe { regs.as_mut_ptr().add(base) };
+                            match result {
+                                Some(v) => put!(d, v),
+                                None => break,
+                            }
+                        }
                         _ => {
                             let func = &code.functions[callee];
                             let args = span!(a, func.params.len());
@@ -1319,17 +1439,7 @@ impl Executor {
         // A runtime error: name each frame, innermost first, as returning
         // through them one by one would.
         loop {
-            if let Some(f) = &code.fns[function] {
-                if let Some(err) = &mut self.trap {
-                    if err.pending_loc.is_none() {
-                        err.pending_loc = f.locs[pc - 1];
-                    }
-                }
-                // Whoever started another body names it.
-                if function < code.functions.len() {
-                    self.push_trace_frame(display_fn_name(&f.name), None);
-                }
-            }
+            self.name_frame(function, pc);
             let Some(caller) = frames.pop() else {
                 break;
             };

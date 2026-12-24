@@ -2,6 +2,7 @@ mod arith;
 mod convert;
 mod display;
 mod heap;
+pub mod layout;
 mod name;
 mod ops;
 mod tagged;
@@ -34,7 +35,10 @@ pub use width::{FloatWidth, IntWidth, OverflowError};
 use std::collections::HashMap;
 
 /// Canonical runtime value representation shared across VM, stdlib, and CLI output.
+///
+/// `repr(u8)` fixes where its parts are: compiled code reads them (see [`layout`]).
 #[derive(Debug, PartialEq)]
+#[repr(u8)]
 pub enum Value {
     Int {
         width: IntWidth,

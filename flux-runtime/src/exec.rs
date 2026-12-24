@@ -11,6 +11,7 @@
 mod eval;
 mod flat;
 mod live;
+mod native;
 mod place;
 mod timers;
 mod values;
@@ -154,6 +155,9 @@ pub struct Executor {
     /// Kept apart so it does not spread the fields calls use over more cache lines.
     reactive: Box<ReactiveState>,
     backend: ActiveBackend,
+    /// The functions whose bytecode is compiled, which come before the
+    /// backend's.
+    compiled: native::Compiled,
     /// One entry per derived value being computed, innermost last: the graph
     /// reads it records when its dependencies are dynamic, or `None`. A stack,
     /// because reading a stale value computes it in the middle of another.
@@ -381,7 +385,8 @@ impl Executor {
 
         let backend = ActiveBackend::from_mode(mode, &program);
         let native = by_index.iter().map(|f| backend.compiles(&f.name)).collect();
-        let flat = flat::FlatCode::new(&program, by_index, native)?;
+        let jit = mode == ExecutionMode::Jit;
+        let (flat, compiled) = flat::FlatCode::new(&program, by_index, native, jit)?;
 
         let mut this = Self {
             graph,
@@ -420,6 +425,7 @@ impl Executor {
                 dirty_order: Vec::new(),
             }),
             backend,
+            compiled,
             tracking: Vec::new(),
             call_depth: 0,
             live: Box::new(live::LiveState {
@@ -619,7 +625,13 @@ impl Executor {
 
     #[cfg(feature = "jit")]
     pub fn jit_stats(&self) -> Option<flux_jit::JitStats> {
-        self.backend.jit_stats()
+        let mut stats = self.backend.jit_stats()?;
+        stats.native = (self.program.functions.iter().enumerate())
+            .filter(|(i, _)| self.compiled.has(*i))
+            .map(|(_, f)| f.name.clone())
+            .collect();
+        stats.returns = self.compiled.returns();
+        Some(stats)
     }
 
     #[cfg(not(feature = "jit"))]

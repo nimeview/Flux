@@ -87,6 +87,14 @@ impl Executor {
                 return value;
             }
         }
+        if let Some((index, stack)) = &mut callback.flat {
+            if self.compiled.takes(*index) && self.call_depth < flux_value::MAX_CALL_DEPTH {
+                self.call_depth += 1;
+                let value = self.run_compiled_on(stack, *index, args, callback.captured);
+                self.call_depth -= 1;
+                return value;
+            }
+        }
         if callback.captured.is_empty() {
             return self.call_function(callback.name, args);
         }
@@ -300,7 +308,9 @@ impl Executor {
         let reads_graph = self.reactive_stale() && self.graph_readers.contains(name);
         // A component's code reads the receiver's members, which compiled
         // code does not know.
-        if !self.vm_only && !self.is_tracking() && !reads_graph && self.receiver.is_none() {
+        let first = self.compiled.takes(func.index);
+        if !first && !self.vm_only && !self.is_tracking() && !reads_graph && self.receiver.is_none()
+        {
             match self
                 .backend
                 .try_call_fn(name, args, &self.graph, self.call_depth)
