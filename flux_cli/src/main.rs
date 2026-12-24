@@ -14,6 +14,11 @@ use flux_lsp::analyze_source;
 use flux_runtime::{ExecutionMode, RuntimeValue};
 use flux_wasm::compile_to_wasm;
 
+mod blocks;
+
+#[global_allocator]
+static ALLOCATOR: blocks::Blocks = blocks::Blocks;
+
 #[derive(Parser)]
 #[command(name = "flux", about = "Flux reactive language compiler and runner")]
 struct Cli {
@@ -141,6 +146,8 @@ enum Commands {
 }
 
 fn main() {
+    // Programs run on this thread.
+    blocks::keep_lists_here();
     let cli = Cli::parse();
     let exit = match cli.command {
         Commands::Run {
