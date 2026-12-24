@@ -20,6 +20,7 @@ checked by CI (`.github/workflows/ci.yml`) from a clean checkout with `--locked`
 | Full test suite | `test` | `cargo test --workspace --all-targets --locked` |
 | JIT ↔ VM parity | `jit` | `cargo test -p flux_jit` and `-p flux_cli --test jit --test native --test parity --test numeric_contract` |
 | Release build | `release` | `cargo build --workspace --release --locked` |
+| Browser runtime | `web` | `scripts/check-web.sh` |
 | Quick-start on the release binary | `release` | `cargo test -p flux_cli --release --test quickstart`, plus `flux init` / `check` / `run` |
 
 ## Visible, not yet blocking
@@ -33,7 +34,6 @@ Stable: parsing and module resolution with per-file diagnostics; the type checke
 
 Experimental, not covered by stability:
 - `--jit` (Cranelift): opt-in. It must match the VM or fall back to it.
-- `flux wasm`: a stub that always fails; no WASM code generation exists.
 - `flux lsp` (one-shot JSON): deprecated in favor of `lsp-server`.
 - `flux migrate`: rewrites older forms to the current syntax.
 

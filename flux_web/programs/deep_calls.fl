@@ -1,0 +1,14 @@
+import io { println }
+
+fn down(n: Int) -> Int {
+    if n == 0 {
+        0
+    } else {
+        1 + down(n - 1)
+    }
+}
+
+fn main() {
+    println("{down(9000)}")
+    println("{down(10000)}")
+}

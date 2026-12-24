@@ -4,6 +4,18 @@ Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 
 ## [Unreleased]
 
+### Added
+
+- `flux_web`, a new crate, runs compiled programs in WebAssembly on the same VM: output, events, timers, and errors are those of `flux run`. There is no command for it yet. `flux_driver::build_file` compiles a program without running it.
+
+### Changed
+
+- `flux_std::platform` has the clocks and the output of the library. On `wasm32` the host must give them; before, `now()` and timers stopped the program there and `println` did nothing.
+
+### Removed
+
+- `flux wasm`, a stub that always failed, and the crate `flux_wasm`.
+
 ## [0.6.0] - 2026-12-25
 
 Flux 0.6 is about speed: programs of the comparison study take 2.7 to 13.7 times less time than in 0.5 on the VM, its reactive scenarios 1.6 to 3.8 times.

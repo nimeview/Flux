@@ -13,7 +13,7 @@ members = [
     "flux_resolve",
     "flux_fmt",
     "flux_lsp",
-    "flux_wasm",
+    "flux_web",
     "flux_driver",
     "flux_cli",
 ]
@@ -36,3 +36,9 @@ debug = false
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+# `flux_web.wasm`: it is downloaded, so size counts as well as speed.
+[profile.web]
+inherits = "dist"
+panic = "abort"
+strip = true

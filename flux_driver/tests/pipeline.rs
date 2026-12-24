@@ -117,3 +117,43 @@ fn check_file_reuses_analysis_cache() {
     assert_eq!(second.types.get("m"), first.types.get("m"));
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Building for another place runs nothing here: not the modules, so an
+/// error or an effect in them waits until the program starts there. The
+/// target decides what the program may use, and the cache is not asked.
+#[test]
+fn build_file_compiles_without_running() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/build-file-test");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("flux.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let main = root.join("main.fl");
+    let made = root.join("made.txt");
+    std::fs::write(
+        &main,
+        format!(
+            "import io {{ write_file }}\nlet done = write_file({:?}, \"x\")\nlet xs = [1]\nlet x = xs[1]\n",
+            made.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let built = flux_driver::build_file(&main)
+        .unwrap_or_else(|failed| panic!("{:?}", failed.diagnostics.errors));
+    assert!(!built.program.nodes.is_empty());
+    assert!(!made.exists(), "the program ran");
+
+    // Running it fills the cache, for the command line.
+    let ran = flux_driver::compile_file(
+        &main,
+        flux_driver::CompileOptions::run(flux_runtime::ExecutionMode::Vm),
+    );
+    assert!(ran.is_err(), "xs[1] is out of bounds");
+    assert!(made.exists());
+
+    flux_std::set_target(flux_std::Target::Web);
+    let refused = flux_driver::build_file(&main);
+    flux_std::set_target(flux_std::Target::Cli);
+    let failed = refused.err().expect("a page has no files");
+    assert_eq!(failed.diagnostics.errors[0].code(), "E034");
+}

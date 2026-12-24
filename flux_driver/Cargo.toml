@@ -19,3 +19,6 @@ stacker = "0.1"
 [features]
 default = []
 jit = ["flux_runtime/jit"]
+
+[dev-dependencies]
+flux_std = { path = "../flux_std" }

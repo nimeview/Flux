@@ -623,7 +623,6 @@ dependencies = [
  "flux_syntax",
  "flux_types",
  "flux_value",
- "flux_wasm",
  "miette",
  "serde_json",
  "tempfile",
@@ -647,6 +646,7 @@ dependencies = [
  "flux_ir",
  "flux_resolve",
  "flux_runtime",
+ "flux_std",
  "flux_syntax",
  "flux_types",
  "sha2",
@@ -795,10 +795,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "flux_wasm"
+name = "flux_web"
 version = "0.6.0"
 dependencies = [
- "flux_ir",
+ "flux_driver",
+ "flux_runtime",
+ "flux_std",
 ]
 
 [[package]]

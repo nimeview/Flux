@@ -4,15 +4,11 @@ use std::process;
 use clap::{Parser, Subcommand};
 use flux_cli::manifest::{init_project, PackageManifest};
 use flux_cli::output::{print_jit_stats, print_runtime_with, report_failure, report_warnings};
-use flux_cli::pipeline::{
-    check_file as typecheck_file, compile_file_with_options, source_from, CompileOptions,
-};
+use flux_cli::pipeline::{check_file as typecheck_file, compile_file_with_options, CompileOptions};
 use flux_cli::repl;
-use flux_diagnostics::SourceFile;
 use flux_fmt::format_source;
 use flux_lsp::analyze_source;
-use flux_runtime::{ExecutionMode, RuntimeValue};
-use flux_wasm::compile_to_wasm;
+use flux_runtime::ExecutionMode;
 
 mod blocks;
 
@@ -130,11 +126,6 @@ enum Commands {
         /// The code, such as `E002` or `2`
         code: String,
     },
-    /// Experimental stub: type-checks the file, but no WASM code generation exists yet (always fails)
-    Wasm {
-        /// Path to the source file
-        file: String,
-    },
     /// Experimental: rewrite older forms to the current syntax (the fixes of warnings E026 and E027, and the 0.0 binding syntax)
     Migrate {
         /// File or directory to migrate (prints diff to stdout by default)
@@ -243,22 +234,12 @@ fn main() {
                 1
             }
         },
-        Commands::Wasm { file } => match wasm_file(&file) {
-            Ok(()) => 0,
-            Err(()) => 1,
-        },
         Commands::Migrate { path, write } => match migrate_cmd(&path, write) {
             Ok(()) => 0,
             Err(()) => 1,
         },
     };
     process::exit(exit);
-}
-
-fn read_source(path: &str) -> miette::Result<SourceFile> {
-    let contents =
-        fs::read_to_string(path).map_err(|e| miette::miette!("failed to read {path}: {e}"))?;
-    Ok(source_from(path, contents))
 }
 
 /// Resolves the file to run: the explicit `file` argument if given, otherwise
@@ -395,17 +376,10 @@ fn run_events(executor: &mut flux_runtime::Executor, status: i32) -> i32 {
 /// status after a failure (reported) or `exit(code)`.
 fn run_main(executor: &mut flux_runtime::Executor) -> Result<i32, i32> {
     match executor.call("main", &[]) {
-        Ok(RuntimeValue::Unit) => Ok(0),
-        Ok(value) => match value.as_int().and_then(|n| u8::try_from(n).ok()) {
-            Some(code) => Ok(i32::from(code)),
-            None => {
-                eprintln!(
-                    "error: `main` returned {}; an exit status must be 0..=255",
-                    value.display_string()
-                );
-                Err(1)
-            }
-        },
+        Ok(value) => flux_driver::exit_status(&value).map_err(|message| {
+            eprintln!("error: {message}");
+            1
+        }),
         Err(err) => {
             // `exit(code)` stops the program on purpose.
             let code = flux_std::take_exit_code();
@@ -531,34 +505,6 @@ fn lsp_file(path: &str) -> Result<(), ()> {
         serde_json::to_string_pretty(&diags).unwrap_or_else(|_| "[]".into())
     );
     Ok(())
-}
-
-fn wasm_file(path: &str) -> Result<(), ()> {
-    let source = read_source(path).map_err(|e| {
-        eprintln!("{e:?}");
-    })?;
-    // Type-check and lower only: the program must not run (or touch the
-    // cache) just to discover that no WASM backend exists yet.
-    let checked = match typecheck_file(std::path::Path::new(path)) {
-        Ok(checked) => checked,
-        Err(failed) => {
-            return report_failure(failed.source(), &failed.sources, &failed.diagnostics)
-        }
-    };
-    let mut diagnostics = flux_diagnostics::DiagnosticBag::new();
-    match flux_ir::lower_to_ir(&checked.hir, source.id, &mut diagnostics) {
-        Some(program) => {
-            let (status, bytes) = compile_to_wasm(&program);
-            // Never report success for output that omits the program.
-            eprintln!(
-                "error: the WASM backend is an experimental stub ({status:?}): it produces only \
-                 an empty {}-byte module and compiles none of `{path}`; nothing was written",
-                bytes.len()
-            );
-            Err(())
-        }
-        None => report_failure(&source, std::slice::from_ref(&source), &diagnostics),
-    }
 }
 
 fn migrate_cmd(path: &str, write: bool) -> Result<(), ()> {

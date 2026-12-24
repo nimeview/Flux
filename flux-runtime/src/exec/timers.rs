@@ -11,8 +11,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use flux_std::platform::since_start;
 use flux_value::SentValues;
 
 use super::Executor;
@@ -81,8 +82,9 @@ impl EventSender {
 
 #[derive(Default)]
 pub(super) struct Timers {
-    /// By when each fires, then the order it was set.
-    queue: BTreeMap<(Instant, u64), Timer>,
+    /// By when each fires (on the clock of `since_start`), then the order
+    /// it was set.
+    queue: BTreeMap<(Duration, u64), Timer>,
     next_seq: u64,
     stopped: bool,
     inbox: Arc<Inbox>,
@@ -134,7 +136,7 @@ impl Executor {
                 timers.next_seq += 1;
                 let id = timers.next_seq as i64;
                 timers.queue.insert(
-                    (Instant::now() + delay, timers.next_seq),
+                    (since_start().saturating_add(delay), timers.next_seq),
                     Timer {
                         id,
                         period,
@@ -178,13 +180,13 @@ impl Executor {
             return None;
         }
         let (due, _) = self.timers.queue.keys().next()?;
-        Some(due.saturating_duration_since(Instant::now()))
+        Some(due.saturating_sub(since_start()))
     }
 
     /// Sends the events of the timers that are due, each as one batch, in
     /// the order they are due (and were set). An `every` timer is set again.
     pub fn run_due_timers(&mut self) {
-        let now = Instant::now();
+        let now = since_start();
         while self.trap.is_none() && !self.timers.stopped {
             let Some((&(due, seq), _)) = self.timers.queue.iter().next() else {
                 break;
@@ -209,7 +211,7 @@ impl Executor {
                 };
                 self.timers
                     .queue
-                    .insert((due + period, self.timers.next_seq), again);
+                    .insert((due.saturating_add(period), self.timers.next_seq), again);
             }
             let receiver = timer.receiver;
             self.with_receiver(receiver, |this| {

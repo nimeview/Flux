@@ -1,0 +1,36 @@
+import io { println }
+
+import time { now, after, every, cancel, stop }
+
+event Tick
+
+event Say(text: String)
+
+let mut n = 0
+
+let started = now()
+
+on Tick {
+    n = n + 1
+    println("tick {n}")
+    if n == 3 {
+        stop()
+    }
+}
+
+on Say(text) {
+    println(text)
+}
+
+watch n {
+    println("n is {n}")
+}
+
+fn main() {
+    let gone = after(5, Say("never"))
+    after(15, Say("second"))
+    after(5, Say("first"))
+    every(30, Tick())
+    cancel(gone)
+    println("{now() - snap(started) < 5000}")
+}

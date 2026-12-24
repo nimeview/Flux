@@ -576,7 +576,6 @@ Errors name types as written in Flux: `Int`, `Float`, `Option[Int]`, `Result[Int
 | `flux init [path] [--lib]` | Create a project: an app (`main.fl`) or, with `--lib`, a library (`lib.fl` + `lib_test.fl`). Refuses a directory that already has `flux.toml` and never overwrites a source file |
 | `flux lsp file.fl` | JSON diagnostics (one-shot; prefer `lsp-server`) |
 | `flux lsp-server` | Stdio LSP: diagnostics, hover, completion, go-to-def, format, document symbols, rename |
-| `flux wasm file.fl` | Experimental stub: always fails, writes nothing |
 
 **`flux fmt`.** A value `if` chain with statements in any branch uses block layout throughout. Plain chains stay on one line with `else if`; `else { if … }` becomes `else if …`. A one-statement arm written on the arm's line (`=> emit E()`, `=> n += 1`) stays there; a block arm stays a block, even with one statement; an empty block arm prints `{}`. The formatter keeps `//` comments between statements in functions and handlers. Comments on their own lines are re-indented. Comments after a statement on the same line and before the closing brace are kept. A comment inside an expression, such as between array elements, is refused: "fmt cannot preserve a comment inside an expression yet; move it to its own line; the file was left unchanged".
 
@@ -615,7 +614,6 @@ Pipeline: **parse → resolve imports → HIR → monomorphize → typecheck →
 - JIT opt-in: `--jit`, environment `FLUX_JIT=1`, or `[run] jit = true` in `flux.toml`
 - The JIT compiles functions, handlers, watches, derived values, and initialization from the VM's bytecode once they have run for long, also from the middle of a loop. It has machine code for numbers, loops, calls, arrays, structs, enums, `Option`, and `Result`. The VM does the rest, such as most string and map work, and goes on from the same instruction when a check fails, so results, errors, and traces are the VM's
 - `flux run --jit --verbose` lists what was compiled and how often it went back to the VM
-- WASM backend: a stub that always fails; there is no code generation
 
 ## 11. Host model
 

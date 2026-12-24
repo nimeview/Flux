@@ -5,6 +5,7 @@ mod math;
 pub mod methods;
 mod modules;
 mod os;
+pub mod platform;
 mod str_ext;
 
 pub use modules::{
@@ -338,14 +339,12 @@ pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
             if name.ends_with("ln") {
                 text.push('\n');
             }
-            // `print!` panics when the reader has gone away (`flux run app.fl |
-            // head`); a closed stream just drops the output instead.
-            use std::io::Write;
-            let _ = if name.starts_with('e') {
-                std::io::stderr().write_all(text.as_bytes())
+            let stream = if name.starts_with('e') {
+                platform::Stream::Err
             } else {
-                std::io::stdout().write_all(text.as_bytes())
+                platform::Stream::Out
             };
+            platform::write(stream, &text);
             Some(Value::Unit)
         }
         "args" => Some(Value::array(
@@ -495,11 +494,7 @@ pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
         "assert_eq" => math::assert_eq(args.first()?, args.get(1)?).ok(),
         "read_line" => Some(io::read_line()),
         // Milliseconds since 1970-01-01 UTC.
-        "now" => Some(Value::int_i64(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64),
-        )),
+        "now" => Some(Value::int_i64(platform::unix_ms())),
         "read_stdin" => Some(os::read_stdin()),
         "read_bytes" => Some(os::read_bytes(str_arg(args.first())?)),
         "write_bytes" => match args.get(1)? {

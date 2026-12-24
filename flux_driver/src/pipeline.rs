@@ -300,6 +300,59 @@ pub fn compile_file(path: &Path, options: CompileOptions) -> Result<Compiled, Co
     compile_file_with_host(path, options, flux_runtime::Host::default())
 }
 
+/// A program compiled by [`build_file`], to run somewhere else.
+pub struct Built {
+    pub source: SourceFile,
+    pub sources: Vec<SourceFile>,
+    pub program: CompiledProgram,
+    pub warnings: Vec<FluxWarning>,
+}
+
+/// Compiles the program at `path` without running any of it, for the target
+/// set with `flux_std::set_target`. The cache is not read: a program there
+/// may have been checked for another target.
+pub fn build_file(path: &Path) -> Result<Built, CompileFailed> {
+    let options = CompileOptions::run(ExecutionMode::Vm).without_cache();
+    let mut diagnostics = DiagnosticBag::new();
+    let (artifacts, program) = file_to_ir(path, &options, &mut diagnostics)?;
+    Ok(Built {
+        source: artifacts.source,
+        sources: artifacts.sources,
+        program,
+        warnings: diagnostics.warnings,
+    })
+}
+
+/// Resolves and compiles the program at `path`, without running any of it.
+/// The artifacts come without their `ir`, which is returned beside them.
+fn file_to_ir(
+    path: &Path,
+    options: &CompileOptions,
+    diagnostics: &mut DiagnosticBag,
+) -> Result<(Artifacts, CompiledProgram), CompileFailed> {
+    let resolved = match try_resolve_file_with_root(path, None, diagnostics) {
+        Ok(resolved) => resolved,
+        Err(failure) => return Err(resolve_failed(path, failure, std::mem::take(diagnostics))),
+    };
+    let project_root = find_project_root(path);
+    let mut artifacts = lower_to_ir_resolved(
+        resolved.root.clone(),
+        &resolved,
+        options,
+        Some(CompileCache::cache_key_resolved(&resolved)),
+        Some(project_root.as_path()),
+        diagnostics,
+    )?;
+    match artifacts.ir.take() {
+        Some(ir) if !diagnostics.has_errors() => Ok((artifacts, ir)),
+        _ => Err(CompileFailed::new(
+            artifacts.source,
+            artifacts.sources,
+            std::mem::take(diagnostics),
+        )),
+    }
+}
+
 /// Like [`compile_file`], for a host that gives the program's `extern fn`s.
 pub fn compile_file_with_host(
     path: &Path,
@@ -326,36 +379,8 @@ pub fn compile_file_with_host(
         return Err(CompileFailed::new(source, Vec::new(), diagnostics));
     }
     let mut diagnostics = DiagnosticBag::new();
-    let resolved = match try_resolve_file_with_root(path, None, &mut diagnostics) {
-        Ok(resolved) => resolved,
-        Err(failure) => return Err(resolve_failed(path, failure, diagnostics)),
-    };
-    let root = resolved.root.clone();
-    let project_root = find_project_root(path);
-    let cache_key = Some(CompileCache::cache_key_resolved(&resolved));
-    let artifacts = lower_to_ir_resolved(
-        root,
-        &resolved,
-        &options,
-        cache_key,
-        Some(project_root.as_path()),
-        &mut diagnostics,
-    )?;
-    if diagnostics.has_errors() {
-        return Err(CompileFailed::new(
-            artifacts.source,
-            artifacts.sources,
-            diagnostics,
-        ));
-    }
+    let (artifacts, ir) = file_to_ir(path, &options, &mut diagnostics)?;
     let warnings = std::mem::take(&mut diagnostics.warnings);
-    let Some(ir) = artifacts.ir else {
-        return Err(CompileFailed::new(
-            artifacts.source,
-            artifacts.sources,
-            diagnostics,
-        ));
-    };
     let executor = Executor::with_host(ir, options.mode, host).map_err(|err| {
         diagnostics.push(executor_error_diagnostic(
             err,
@@ -752,5 +777,19 @@ pub fn source_from(path: impl Into<String>, contents: impl Into<String>) -> Sour
         id: SourceId(0),
         path: path.into(),
         contents: contents.into(),
+    }
+}
+
+/// The exit status that `main`'s result stands for, or what is wrong with it.
+pub fn exit_status(result: &flux_runtime::RuntimeValue) -> Result<i32, String> {
+    if matches!(result, flux_runtime::RuntimeValue::Unit) {
+        return Ok(0);
+    }
+    match result.as_int().map(u8::try_from) {
+        Some(Ok(status)) => Ok(i32::from(status)),
+        _ => Err(format!(
+            "`main` returned {}; an exit status must be 0..=255",
+            result.display_string()
+        )),
     }
 }

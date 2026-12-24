@@ -54,24 +54,6 @@ fn init_check_run_fmt_from_root_and_subdirectory() {
 }
 
 #[test]
-fn wasm_stub_fails_instead_of_reporting_success() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("main.fl"), "let x = 1\nlet y = x + 1\n").unwrap();
-    let output = flux(&["wasm", "main.fl"], dir.path());
-    assert!(!output.status.success());
-    assert!(
-        text(&output.stderr).contains("experimental stub"),
-        "{}",
-        text(&output.stderr)
-    );
-    assert_eq!(
-        fs::read_dir(dir.path()).unwrap().count(),
-        1,
-        "wasm wrote files"
-    );
-}
-
-#[test]
 fn run_without_manifest_explains_the_lookup() {
     let dir = tempfile::tempdir().unwrap();
     let output = flux(&["run"], dir.path());

@@ -1,0 +1,18 @@
+import io { eprintln, println }
+
+import time { after }
+
+event Break(at: Int)
+
+let xs = [1, 2, 3]
+
+on Break(at) {
+    println("{xs[at]}")
+}
+
+fn main() {
+    after(1, Break(2))
+    after(2, Break(3))
+    after(3, Break(1))
+    eprintln("started")
+}
