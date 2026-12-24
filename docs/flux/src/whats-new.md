@@ -1,96 +1,33 @@
-# What changed in 0.5
+# What changed in 0.6
 
-Flux 0.5 addresses problems found in the comparison study and bugs found during implementation. Value `if` branches and `match` arms now use one form across more contexts. Diagnostics give more specific messages and have explanations through `flux explain`. The standard library adds methods for text, sorting, and maps. Struct and enum values also use fewer VM instructions. The full list is in `CHANGELOG.md` at the root of the repository.
+Flux 0.6 is about speed. The language and the library are those of 0.5: programs give the same results, errors, and traces, only sooner. The full list is in `CHANGELOG.md` at the root of the repository.
 
-## Value `if` and `match`
+## Faster programs
 
-A value `if` branch can run statements before its value, and `else if` works in a binding or another expression:
+Programs run on a new virtual machine. Values are half as large, maps find a key by its hash, and memory a program is done with is used again at once. Times in milliseconds for the programs of the comparison study, on one computer:
 
-```flux
-import io { println }
+| Program | 0.5 | 0.6 | 0.6 with `--jit` |
+|---|---|---|---|
+| fib | 955 | 108 | 39 |
+| spectral-norm | 2346 | 289 | 69 |
+| nbody | 7064 | 756 | 132 |
+| fannkuch | 7271 | 531 | 141 |
+| binary-trees | 31503 | 4071 | 2035 |
+| maps | 351 | 91 | 91 |
+| strings | 244 | 91 | 91 |
 
-fn describe(n: Int) -> String {
-    let text = if n < 0 {
-        let magnitude = -n
-        "minus {magnitude}"
-    } else if n == 0 {
-        "zero"
-    } else {
-        "plus {n}"
-    }
-    text
-}
+Reactive programs gain too. The study's four scenarios, which send many events through derived values, handlers, and watches, take 1.6 to 3.8 times less time. Checking a program takes as long as before.
 
-fn main() {
-    println("{describe(-4)} {describe(0)} {describe(3)}")
-}
-```
+## The JIT
 
-```output
-minus 4 zero plus 3
-```
+`flux run --jit` is still experimental and has to be asked for, but it is a different compiler. It starts when code has run for long, also in the middle of a loop, so short programs do not wait for it. Besides numbers it compiles arrays, structs, enums, `Option`, and `Result`, in functions, handlers, watches, and derived values. Most string and map work gains nothing from it and stays on the virtual machine.
 
-A `match` arm can be one `emit` or assignment statement. A block arm needs no comma after it. In an `on` handler, arm blocks can also write sources and use loops:
+In 0.5, `--jit` could make a program slower, reactive ones above all. None of the programs above does noticeably worse with it now. `flux run --jit --verbose` shows what was compiled.
 
-```flux
-import io { println }
+## Changed behavior
 
-event Pick(n: Int)
+- A function with a `mut` parameter whose last line calls a component's method (`c.bump(2)`) no longer stops with an internal error.
+- Two kinds of extreme code are refused before the program starts: more than 255 values passed at once to an event, a component, or a function held in a value, and a function that assigns more than 256 different parts of values, such as fields. See the limits in `SPEC.md`.
+- The Rust API for embedding Flux changed in several places; the changelog lists them.
 
-event Chosen
-
-on Pick(n) {
-    match n {
-        0 => emit Chosen(),
-        _ => {}
-    }
-}
-
-on Chosen {
-    println("chosen")
-}
-
-fn main() {
-    emit Pick(0)
-    emit Pick(1)
-}
-```
-
-```output
-chosen
-```
-
-See [Control flow](./basics.md#control-flow) and [Blocks in arms](./data.md#blocks-in-arms).
-
-## Library methods
-
-`String.slice(start, end)` counts characters. `pad_start` and `pad_end` repeat a fill string to a width. `sorted_by` and `sort_by` accept tuple keys, compared in order; equal keys keep their order. `Map::new()` makes an empty map without an import.
-
-```flux
-import io { println }
-
-fn main() {
-    let text = "привет мир"
-    let words = [("b", 2), ("a", 2), ("c", 5)]
-    let ordered = words.sorted_by(|e| (-e.1, e.0))
-    let mut counts: Map[String, Int] = Map::new()
-    counts["a"] = 2
-    println("{text.slice(0, 6)} {"7".pad_start(3, "0")}")
-    println("{ordered} {counts}")
-}
-```
-
-```output
-привет 007
-[("c", 5), ("a", 2), ("b", 2)] {"a": 2}
-```
-
-See [The standard library](./stdlib.md#methods) for the method list.
-
-## Diagnostics and changed behavior
-
-Errors now name types as Flux writes them and give more specific help for close names, imports, wrong argument counts, and reactive effects. `flux explain E001` prints the matching [error-code explanation](./error-codes.md); it also accepts short forms such as `e1` and `1`. The CLI suggests an explanation command after a compile error.
-
-Mixed `Int` and `Float` branches of a value `if` or `match` now produce a `Float` value at run time: `if true { 3 } else { 2.5 }` gives `3.0`. E015 now warns for an unused local `let`, unless its name starts with `_`. A non-exhaustive `match` is E036 instead of E005. See [Reading errors](./reading-errors.md).
-
-[What changed in 0.4](./whats-new-0.4.md) is still available.
+[What changed in 0.5](./whats-new-0.5.md) is still available.

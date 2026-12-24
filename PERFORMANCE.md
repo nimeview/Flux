@@ -423,6 +423,40 @@ Retired instructions on the VM, before and after the value and call changes:
 
 Struct and enum values now share their type, variant, and field names (`Arc<str>`). Up to two fields sit inline, sorted by name; more fields use a heap allocation. The old layout used a `HashMap` with an owned name for each field. Calls look up user functions first with a fast hash. On the 0.4 benchmark workloads, instruction counts changed by 0 to -1.5%, with no regression. The IR cache version changed; old entries are rebuilt. Language behavior is unchanged.
 
+## 0.6 against 0.5 (2026-12-25)
+
+Intel Core i9-9880H, Linux, release builds of `v0.5.0` and 0.6, run alternately. Wall-clock time of the whole `flux run --no-cache` in milliseconds and retired instructions (`perf stat`, user mode) in billions; best of 3 runs, of 5 for the reactive scenarios, one run of binary-trees. The programs are in `comparison/compute` and `comparison/reactive/flux`.
+
+| Program | 0.5 VM | 0.6 VM | 0.5 `--jit` | 0.6 `--jit` |
+|---------|--------|--------|-------------|-------------|
+| fib | 955 ms, 4.91 | 108 ms, 0.57 | 46 ms, 0.20 | 39 ms, 0.18 |
+| spectral_norm | 2346 ms, 13.88 | 289 ms, 1.94 | 1899 ms, 11.47 | 69 ms, 0.34 |
+| nbody | 7064 ms, 37.38 | 756 ms, 4.70 | 7055 ms, 37.37 | 132 ms, 0.75 |
+| fannkuch | 7271 ms, 41.92 | 531 ms, 3.60 | 7285 ms, 41.92 | 141 ms, 0.76 |
+| strings | 244 ms, 1.32 | 91 ms, 0.40 | 246 ms, 1.32 | 91 ms, 0.40 |
+| maps | 351 ms, 1.88 | 91 ms, 0.44 | 352 ms, 1.88 | 91 ms, 0.44 |
+| binary_trees | 31503 ms, 139.93 | 4071 ms, 20.21 | 36452 ms, 171.20 | 2035 ms, 9.22 |
+| chain | 288 ms, 1.51 | 176 ms, 1.04 | 718 ms, 2.99 | 177 ms, 1.04 |
+| fan | 353 ms, 1.95 | 186 ms, 1.12 | 1003 ms, 4.62 | 189 ms, 1.13 |
+| counters | 126 ms, 0.56 | 75 ms, 0.31 | 132 ms, 0.57 | 75 ms, 0.31 |
+| todos | 752 ms, 3.64 | 196 ms, 1.09 | 766 ms, 3.84 | 198 ms, 1.10 |
+
+`flux check` takes 9% fewer instructions for `inventory_totals.fl` (5.05M) and 8% fewer for `showcase.fl` (14.93M).
+
+Against CPython on the same machine, measured apart from the table above without `perf`, best of 3 to 5 runs, in milliseconds:
+
+| Program | Python | 0.6 VM | 0.6 `--jit` |
+|---------|--------|--------|-------------|
+| fib | 203 | 92 | 25 |
+| spectral_norm | 811 | 277 | 56 |
+| nbody | 1182 | 740 | 118 |
+| fannkuch | 976 | 516 | 127 |
+| strings | 110 | 77 | 77 |
+| maps | 138 | 78 | 78 |
+| binary_trees | 3626 | 3848 | 1886 |
+
+What made the difference, in the order it was done: flat register bytecode instead of a walk over nested IR; 16-byte values; machine code from that bytecode; maps by hash instead of a B-tree, whose lookups cost more branch misses with each key; holder counts without atomic instructions, which were 10–20% of the time in strings and binary-trees; and reuse of small blocks by `flux` itself (`flux_cli/src/blocks.rs`), which takes 25% off strings, 14% off binary-trees on the VM, and 22% with `--jit`. jemalloc, tcmalloc, and mimalloc were tried in its place and each slowed maps.
+
 ## Findings
 
 1. **Arrays were copied quadratically (fixed).** `Value::Array(Vec<Value>)` has full value semantics, so every read of a local array (`len(xs)`, `get(xs, i)`, passing it to a function) deep-clones it, nested structs included. `xs = push(xs, v)` copies it as well, because the old value is still held by `xs` during the call. Doubling the size roughly quadruples the time, for building (`push`: 500 → 0.3 s, 1,000 → 0.9 s, 2,000 → 3.6 s) and for indexed scanning (1,000 → 1.1 s, 2,000 → 4.2 s). Fix:

@@ -18,7 +18,7 @@ checked by CI (`.github/workflows/ci.yml`) from a clean checkout with `--locked`
 | Formatting | `fmt` | `cargo fmt --all -- --check` |
 | Lint, incl. tests and benches | `clippy` | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | Full test suite | `test` | `cargo test --workspace --all-targets --locked` |
-| JIT ↔ VM parity | `jit` | `cargo test -p flux_jit` and `-p flux_cli --test jit --test numeric_contract` (single-threaded) |
+| JIT ↔ VM parity | `jit` | `cargo test -p flux_jit` and `-p flux_cli --test jit --test native --test parity --test numeric_contract` |
 | Release build | `release` | `cargo build --workspace --release --locked` |
 | Quick-start on the release binary | `release` | `cargo test -p flux_cli --release --test quickstart`, plus `flux init` / `check` / `run` |
 
@@ -42,7 +42,7 @@ Deferred and not claimed:
 
 ## Versioning and compatibility
 
-- **One version for the toolchain.** The language, standard library, compiler, and CLI share the workspace version (`Cargo.toml`, currently `0.5.0`). `flux repl` shows it.
+- **One version for the toolchain.** The language, standard library, compiler, and CLI share the workspace version (`Cargo.toml`, currently `0.6.0`). `flux repl` shows it.
 - **Before 1.0**, a minor release (`0.x` → `0.(x+1)`) may change syntax, semantics, the standard library, or CLI behavior. A patch release (`0.x.y`) only fixes defects. A fix can still reject a program that relied on the defect (for example, keywords now end at a word boundary). Every user-visible change, breaking ones included, is listed in `CHANGELOG.md`.
 - **1.0** freezes the stable surface listed above. After that, breaking changes require a major version.
 - **Package `version`** in `flux.toml` is informational. Dependencies are resolved by path, not by version.

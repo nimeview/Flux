@@ -31,8 +31,9 @@ parse → HIR → monomorphize → typecheck → resolve method calls → IR →
 | `flux-syntax` | Pest parser + AST | `flux.pest`, `parser.rs`, `ast.rs` |
 | `flux_hir` | HIR lowering, scopes, symbols | `lower.rs`, `nodes.rs`, `symbol.rs` |
 | `flux_types` | Type inference, monomorphization, checking | `check.rs`, `mono.rs`, `types.rs`, `builtins.rs` |
-| `flux_ir` | Stack-machine bytecode | `lower.rs`, `lib.rs` |
-| `flux-runtime` | Reactive dependency graph + VM executor | `graph.rs`, `exec.rs`, `exec/live.rs`, `exec/timers.rs` |
+| `flux_ir` | Nested IR, and the flat register bytecode compiled from it | `lower.rs`, `flat.rs`, `flat/compile.rs` |
+| `flux_value` | Values, arithmetic, maps, their layout in memory | `lib.rs`, `map.rs`, `layout.rs`, `sent.rs` |
+| `flux-runtime` | Reactive dependency graph + VM executor | `graph.rs`, `exec.rs`, `exec/flat.rs`, `exec/native.rs`, `exec/live.rs`, `exec/timers.rs` |
 | `flux_jit` | Cranelift JIT: hot bytecode to machine code | `native/` |
 | `flux_std` | Standard library builtins + I/O | `lib.rs`, `io.rs` |
 | `flux_resolve` | Multi-file import resolution | `lib.rs` |
@@ -41,7 +42,7 @@ parse → HIR → monomorphize → typecheck → resolve method calls → IR →
 | `flux_wasm` | WASM backend (stub) | `lib.rs` |
 | `flux_diagnostics` | Spans, miette error types E000–E036 | `error.rs`, `lib.rs` |
 | `flux_driver` | Unified compile pipeline + IR cache | `pipeline.rs`, `cache.rs`, `options.rs` |
-| `flux_cli` | CLI binary, REPL, project init | `main.rs`, `repl.rs`, `manifest.rs` |
+| `flux_cli` | CLI binary, REPL, project init | `main.rs`, `repl.rs`, `manifest.rs`, `blocks.rs` |
 
 ---
 
@@ -60,6 +61,8 @@ Writes settle in **batches**: the outermost `emit` or `act fn` call opens one, n
 The runtime (`flux-runtime`) keeps the graph in `graph.rs` and runs programs in `exec.rs`. Event dispatch and settling use node ids and reused buffers in `ReactiveState`, kept behind a `Box` so that it does not spread the fields calls use over more cache lines. A derived value with a conditional reads its dependencies as it runs (`tracking_scope`), so it depends only on the branch it took.
 
 **The VM.** `flux_ir::flat` compiles a function into one array of 8-byte instructions over numbered registers, and `exec/flat.rs` runs it. A derived value, a handler, a watch, and each initialization statement is compiled the same way, after the functions in `FlatProgram::fns` (`Bodies` says where). Registers, names, and other operands are 8- or 16-bit numbers; `compile` returns `Refused` for code they cannot describe, which stops the program before it runs (`ExecutorError::TooLarge`). Long functions and array literals do fit: a conditional jump that goes too far goes through a plain one (`link`), and a long literal is built in pieces (`Op::Extend`). `exec/eval.rs` has what the loop leaves to the executor: calls of an `act fn`, the library, and its callbacks. Reactive instructions name a value by its index in `CompiledProgram::nodes`: for a module's value that is its graph node, for a component's member (`own`) its place in the receiver's instance. `flux_cli/tests/recorded` holds results that this VM and the tree-walking one it replaced agreed on; `flat_vm.rs` and `differential.rs` check them, and compare with the JIT. `exec/flat.rs` reads registers and code unchecked, so `flat::verify` must accept every function first; a new instruction needs a case there. `flat/moves.rs` turns the last read of a local into a move, so that a `mut` parameter is changed in place rather than copied; a new instruction must list its registers there too. Numbers are written to and copied between registers field by field (`put_int`, `put_copy`): building a value elsewhere and moving it whole stalls the processor and doubled the running time. With components, `moves.rs` is skipped and a parameter that is written is first kept in a local of its own, because a program can see when an instance's last holder goes. The nested IR stays: `flat::compile` reads it.
+
+**Memory.** Values count their holders with `Rc`, so a `Value` and an `Executor` stay on one thread; `SentValues` carries copies to another. The `flux` program has an allocator of its own (`flux_cli/src/blocks.rs`): blocks of up to 512 bytes go on lists by size on the thread that runs the program, other threads go through a shared store. It is only in the binary, so the crates work with any allocator.
 
 **Components.** A `live fn` is compiled as a template of nodes, handlers, and watches. The runtime instantiates it on each call (`flux-runtime/src/exec/live.rs`). Each instance has its own member nodes, handlers, and watches. Instances live while a value holds them. Component code runs on the VM, with the same results under `--jit`.
 

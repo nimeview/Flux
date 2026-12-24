@@ -2,7 +2,9 @@
 
 [Introduction](./introduction.md)
 
-[What changed in 0.5](./whats-new.md)
+[What changed in 0.6](./whats-new.md)
+
+[What changed in 0.5](./whats-new-0.5.md)
 
 [What changed in 0.4](./whats-new-0.4.md)
 

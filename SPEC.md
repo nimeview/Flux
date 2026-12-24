@@ -74,7 +74,7 @@ The VM is the reference; the JIT must produce the same value or error, or fall b
 - Mixed integer and float arithmetic converts the integer to the float operand's type: `Float32` with a `Float32` operand (which may round a large integer: `16777217 + 0.0f32` is `16777216.0`), and `Float64` otherwise. Operators on two integers keep the integer type, so `Int / Int` is `Int`: division by zero is a runtime error rather than a value of another type.
 - When a value `if` or `match` has branches of different number types, its type is their wider type. A narrower branch is converted when it runs: `if true { 3 } else { 2.5 }` is the `Float` value `3.0`. This also applies to derived values. Array elements still must have the same type; `[3, 2.5]` is **E005**. A trailing `if … else` statement used as a function or block value still requires exact branch types.
 - To handle integer overflow or division by zero as a value, use the [checked integer methods](#library-methods): `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`, `checked_neg`, and `checked_pow` return `None` instead of stopping with a runtime error.
-- A shift by a negative amount or by the left operand's type width or more is the runtime error `integer overflow`. Bits shifted out are dropped rather than causing overflow; signed right shift keeps the sign (`-8 >> 1` is `-4`). The JIT runs code with bit operations on the VM.
+- A shift by a negative amount or by the left operand's type width or more is the runtime error `integer overflow`. Bits shifted out are dropped rather than causing overflow; signed right shift keeps the sign (`-8 >> 1` is `-4`).
 - `<`, `<=`, `>`, `>=` also order two strings, by Unicode code point: `"a" < "b"`, and `"Z" < "a"`. A string and a number cannot be compared.
 - Casts are checked: an integer out of the target range, a negative value cast to an unsigned type, or a `NaN`/infinite/out-of-range float cast to an integer is the runtime error `numeric cast out of range`. Float → integer casts truncate toward zero.
 - A runtime error stops the current evaluation and is reported as `runtime error: <message> in <context>`, where the context names the binding, `watch`, or `on` handler, followed by what was running, innermost first: `  at <name> (<path>:<line>:<column>)`. The location is the failing statement in that frame, or the declaration of a derived binding; a statement directly in a `match` arm reports the `match`, and a module-level `if` has no location. A trace longer than 12 frames shows its 10 innermost and 2 outermost. Both engines report the same text: an error in compiled code replays on the VM, and the rest of the run stays there. Statements after the failing one do not run, and when settling a batch fails, no watch runs. If the error happens during module initialization, `flux run` exits non-zero. Out-of-range integer *literals* are rejected at parse time.
@@ -294,7 +294,7 @@ Recursive components support trees whose children change. A node can have `pub l
 | `map_remove(m, k)` | `m` without `k` |
 | `map_keys(m)`, `map_values(m)` | arrays, in key order |
 
-Maps are equal when they have the same keys with equal values. The JIT has no form for maps, so code that receives or builds one runs on the VM. A map holds at most 10,000,000 entries.
+Maps are equal when they have the same keys with equal values. A map holds at most 10,000,000 entries.
 
 ### Equality
 
@@ -509,6 +509,8 @@ These limits keep extreme programs a language error rather than a native stack o
 | Syntax tree depth (e.g. one operator chain `1 + 1 + …`) | 1,000 levels | parse error (E000); split it with `let` |
 | Collection length (`range`, `push`, …) | 10,000,000 elements | runtime error `allocation limit exceeded` |
 | String built by `+` or interpolation | 100,000,000 bytes | runtime error `allocation limit exceeded` |
+| Values passed to an event, a component, a host function, or a function value (`let g = \|x\| …`) at once | 255 | refused before the program runs |
+| Different parts of values (`p.x`, `xs[i].y`) assigned in one function | 256 | refused before the program runs |
 
 ## 7. Diagnostics
 
@@ -607,12 +609,12 @@ A registry/version dependency (`name = "1.2.0"`) is an error, because no registr
 
 Pipeline: **parse → resolve imports → HIR → monomorphize → typecheck → IR → VM/JIT**.
 
-- Default: stack VM with reactive graph
+- Default: a VM that runs flat register bytecode, with the reactive graph
 - **Entry point.** If the root module defines `fn main()` or `fn main() -> Int` (no parameters; any other signature is a compile error), `flux run` calls it after module initialization. The program then owns stdout: no banner and no binding dump are printed. The exit status is `main`'s `Int` result (it must be 0..=255; another value is an error with status 1), or 0 for a `Unit` `main`. A runtime error in `main` is reported on stderr with status 1. Without `main`, `flux run` prints the module's reactive bindings as before.
 - `const` bindings are compile-time constants: a pure `fn` (including `main`) may read them. Reading `let` / `let mut` module bindings from a pure `fn` is still a reactive read (E002).
 - JIT opt-in: `--jit`, environment `FLUX_JIT=1`, or `[run] jit = true` in `flux.toml`
-- Cranelift JIT compiles numeric derived nodes, pure functions (including loops, early `return`, recursion, and calls to functions defined earlier), and eligible `watch`/`on` bodies with a `while` or `for` loop, using tag-aware int/float arithmetic. A handler or watch whose body has no loop runs on the VM even with `--jit`. `match` on integers and on user enums (tuple payloads), string `+` and ordering, `to_string`, and interpolation are compiled. A derived value whose conditional branch reads a reactive node, directly or through an `rfn`, runs on the VM, which records the dependencies of the branch it took (`dynamic_dependencies`). Structs, struct-variant fields, `break`/`continue`, `emit`, calls through function values, and other ineligible IR fall back to the VM. So does any call whose inputs include a struct, a closure, `Option`, `Result`, or a map, which have no tagged form
-- `flux run --jit --verbose` prints JIT compile/fallback statistics
+- The JIT compiles functions, handlers, watches, derived values, and initialization from the VM's bytecode once they have run for long, also from the middle of a loop. It has machine code for numbers, loops, calls, arrays, structs, enums, `Option`, and `Result`. The VM does the rest, such as most string and map work, and goes on from the same instruction when a check fails, so results, errors, and traces are the VM's
+- `flux run --jit --verbose` lists what was compiled and how often it went back to the VM
 - WASM backend: a stub that always fails; there is no code generation
 
 ## 11. Host model
