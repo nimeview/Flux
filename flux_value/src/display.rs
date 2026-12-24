@@ -95,7 +95,7 @@ fn write_value(out: &mut String, value: &Value) {
         Value::Err(v) => write_wrapped(out, "Err", v),
         Value::Map(entries) => {
             out.push('{');
-            for (i, (k, v)) in entries.values().enumerate() {
+            for (i, (k, v)) in entries.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }

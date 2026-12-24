@@ -787,6 +787,8 @@ dependencies = [
 name = "flux_value"
 version = "0.5.0"
 dependencies = [
+ "foldhash",
+ "hashbrown 0.17.1",
  "serde",
  "smallvec",
  "stacker",

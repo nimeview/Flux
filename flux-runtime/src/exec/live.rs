@@ -541,7 +541,7 @@ fn instances_in(value: &RuntimeValue, out: &mut Vec<u64>) {
         RuntimeValue::Option(Some(v)) | RuntimeValue::Ok(v) | RuntimeValue::Err(v) => {
             instances_in(v, out)
         }
-        RuntimeValue::Map(entries) => entries.values().for_each(|(_, v)| instances_in(v, out)),
+        RuntimeValue::Map(entries) => entries.iter().for_each(|(_, v)| instances_in(v, out)),
         _ => {}
     })
 }
@@ -588,12 +588,11 @@ fn replace_handles(value: &RuntimeValue) -> RuntimeValue {
         RuntimeValue::Option(Some(v)) => RuntimeValue::Option(Some(Box::new(replace_handles(v)))),
         RuntimeValue::Ok(v) => RuntimeValue::Ok(Box::new(replace_handles(v))),
         RuntimeValue::Err(v) => RuntimeValue::Err(Box::new(replace_handles(v))),
-        RuntimeValue::Map(entries) => RuntimeValue::Map(Arc::new(
-            entries
-                .iter()
-                .map(|(k, (key, v))| (k.clone(), (key.clone(), replace_handles(v))))
-                .collect(),
-        )),
+        RuntimeValue::Map(entries) => {
+            let mut entries = (**entries).clone();
+            entries.values_mut().for_each(|v| *v = replace_handles(v));
+            RuntimeValue::Map(Arc::new(entries))
+        }
         other => other.clone(),
     })
 }

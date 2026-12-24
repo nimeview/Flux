@@ -12,7 +12,6 @@ pub use modules::{
     std_module_exports, std_module_name, target, Target, STD_MODULES,
 };
 
-use flux_value::MapKey;
 pub use flux_value::Value;
 pub use os::take_exit_code;
 
@@ -201,14 +200,12 @@ pub fn call_builtin_checked(
         if let (Some(Value::Map(entries)), Some(k), Some(v)) =
             (args.first(), args.get(1), args.get(2))
         {
-            let key = MapKey::of(k)?;
-            if !entries.contains_key(&key) && entries.len() as u64 >= flux_value::MAX_COLLECTION_LEN
-            {
-                return Some(Err(flux_value::ArithError::AllocationLimit));
+            if !flux_value::Map::is_key(k) {
+                return None;
             }
             let mut entries = (**entries).clone();
-            entries.insert(key, (k.clone(), v.clone()));
-            return Some(Ok(Value::Map(std::sync::Arc::new(entries))));
+            let added = entries.insert(k.clone(), v.clone());
+            return Some(added.map(|()| Value::Map(std::sync::Arc::new(entries))));
         }
     }
     // `set(xs, i, v)`: `xs` with element `i` replaced; `i` must be in range.
@@ -378,9 +375,7 @@ pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
         // `get(xs, i)`: `Some(xs[i])` when `0 <= i < len(xs)`, otherwise `None`.
         "get" => {
             let item = match (args.first()?, args.get(1)) {
-                (Value::Map(entries), Some(k)) => MapKey::of(k)
-                    .and_then(|key| entries.get(&key))
-                    .map(|(_, v)| v.clone()),
+                (Value::Map(entries), Some(k)) => entries.get(k).cloned(),
                 (Value::Array(items), k) => int_arg(k)
                     .and_then(|i| usize::try_from(i).ok())
                     .and_then(|i| items.get(i))
@@ -393,30 +388,26 @@ pub fn call_builtin(name: &str, args: &[Value]) -> Option<Value> {
         // by code point), so `map_keys`/`map_values` are deterministic.
         "map_new" => Some(Value::Map(Default::default())),
         "map_has" => match (args.first()?, args.get(1)?) {
-            (Value::Map(entries), k) => Some(Value::Bool(
-                MapKey::of(k).is_some_and(|key| entries.contains_key(&key)),
-            )),
+            (Value::Map(entries), k) => Some(Value::Bool(entries.contains_key(k))),
             _ => Some(Value::Bool(false)),
         },
         "map_remove" => match (args.first()?, args.get(1)?) {
             (Value::Map(entries), k) => {
                 let mut entries = (**entries).clone();
-                if let Some(key) = MapKey::of(k) {
-                    entries.remove(&key);
-                }
+                entries.remove(k);
                 Some(Value::Map(std::sync::Arc::new(entries)))
             }
             _ => None,
         },
         "map_keys" => match args.first()? {
             Value::Map(entries) => Some(Value::array(
-                entries.values().map(|(k, _)| k.clone()).collect(),
+                entries.iter().map(|(k, _)| k.clone()).collect(),
             )),
             _ => Some(Value::array(vec![])),
         },
         "map_values" => match args.first()? {
             Value::Map(entries) => Some(Value::array(
-                entries.values().map(|(_, v)| v.clone()).collect(),
+                entries.iter().map(|(_, v)| v.clone()).collect(),
             )),
             _ => Some(Value::array(vec![])),
         },

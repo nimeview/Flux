@@ -338,7 +338,7 @@ pub(super) fn loop_items(items: RuntimeValue) -> RuntimeValue {
         // A map gives `(key, value)` tuples in key order.
         RuntimeValue::Map(entries) => RuntimeValue::array(
             entries
-                .values()
+                .iter()
                 .map(|(key, value)| RuntimeValue::tuple(vec![key.clone(), value.clone()]))
                 .collect(),
         ),

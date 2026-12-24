@@ -33,7 +33,6 @@ These may change or disappear, with no compatibility promise:
 ## Known limits
 
 - In a trace, a statement written directly in a `match` arm reports the line of the `match`. A top-level `if` has no location.
-- When compiled code fails, it is run again on the VM to report the error, so a failure after long native work can take a while.
 - Strings order by Unicode code point, not alphabetically.
 
 ## Versions

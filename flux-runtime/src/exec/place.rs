@@ -6,9 +6,7 @@
 //! value as it was. For `part op= v` the caller reads the old part with
 //! [`get`] before evaluating `v`, then stores the combined value.
 
-use std::collections::btree_map::Entry;
-
-use flux_value::{ArithError, MapKey};
+use flux_value::ArithError;
 
 use crate::RuntimeValue;
 
@@ -29,8 +27,7 @@ pub(super) fn get(root: &RuntimeValue, path: &[Key<'_>]) -> Result<RuntimeValue,
                 .and_then(|i| items.get(i))
                 .ok_or(ArithError::IndexOutOfBounds)?,
             (Key::Index(index), RuntimeValue::Map(entries)) => {
-                let key = MapKey::of(index).ok_or(ArithError::KeyNotFound)?;
-                &entries.get(&key).ok_or(ArithError::KeyNotFound)?.1
+                entries.get(index).ok_or(ArithError::KeyNotFound)?
             }
             (Key::Field(field), RuntimeValue::UserStruct(s)) => {
                 s.fields.get(field).ok_or(ArithError::KeyNotFound)?
@@ -64,28 +61,17 @@ pub(super) fn update(
             update(&mut std::sync::Arc::make_mut(items)[at], rest, value)
         }
         (Key::Index(index), RuntimeValue::Map(entries)) => {
-            let key = MapKey::of(index).ok_or(ArithError::KeyNotFound)?;
             // `m[k] = v` adds `k`; anything deeper needs it to be there.
             if rest.is_empty() {
-                let full = entries.len() as u64 >= flux_value::MAX_COLLECTION_LEN;
-                match std::sync::Arc::make_mut(entries).entry(key) {
-                    Entry::Occupied(mut entry) => {
-                        entry.insert((index.clone(), value));
-                    }
-                    Entry::Vacant(_) if full => return Err(ArithError::AllocationLimit),
-                    Entry::Vacant(entry) => {
-                        entry.insert((index.clone(), value));
-                    }
-                }
-                return Ok(());
+                return std::sync::Arc::make_mut(entries).insert(index.clone(), value);
             }
-            if !entries.contains_key(&key) {
+            if !entries.contains_key(index) {
                 return Err(ArithError::KeyNotFound);
             }
-            let entry = std::sync::Arc::make_mut(entries)
-                .get_mut(&key)
+            let part = std::sync::Arc::make_mut(entries)
+                .get_mut(index)
                 .ok_or(ArithError::KeyNotFound)?;
-            update(&mut entry.1, rest, value)
+            update(part, rest, value)
         }
         (Key::Field(field), RuntimeValue::UserStruct(fields)) => {
             if !fields.fields.contains_key(field) {

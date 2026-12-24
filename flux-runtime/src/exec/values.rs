@@ -78,10 +78,7 @@ pub(super) fn index_value(
     index: &RuntimeValue,
 ) -> Result<RuntimeValue, ArithError> {
     if let RuntimeValue::Map(entries) = base {
-        return flux_value::MapKey::of(index)
-            .and_then(|key| entries.get(&key))
-            .map(|(_, v)| v.clone())
-            .ok_or(ArithError::KeyNotFound);
+        return entries.get(index).cloned().ok_or(ArithError::KeyNotFound);
     }
     let at = index.as_int().and_then(|i| usize::try_from(i).ok());
     let element = match (base, at) {

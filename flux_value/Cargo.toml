@@ -6,5 +6,7 @@ license.workspace = true
 
 [dependencies]
 serde = "1.0"
+foldhash = "0.2"
+hashbrown = { version = "0.17", default-features = false }
 smallvec = "1.15"
 stacker = "0.1"

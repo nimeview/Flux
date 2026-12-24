@@ -2,6 +2,7 @@ mod arith;
 mod display;
 pub mod layout;
 mod limits;
+mod map;
 mod name;
 mod ops;
 mod text;
@@ -15,6 +16,7 @@ pub use display::{
     binding_display_name, render, type_display_name, TUPLE_TYPE, VARIANT_FIELDS_TYPE,
 };
 pub use limits::{concat_strings, int_range, MAX_CALL_DEPTH, MAX_COLLECTION_LEN, MAX_STRING_LEN};
+pub use map::Map;
 pub use name::{Name, Names};
 pub use ops::{float_from_f64, float_to_f64, int_from_i64, int_to_i64};
 pub use text::Text;
@@ -55,9 +57,9 @@ pub enum Value {
     /// not fit in 16 bytes.)
     Ok(Box<Value>),
     Err(Box<Value>),
-    /// `Map[K, V]`, ordered by key; each entry keeps the key's own value
-    /// (with its integer width). Shared and copied on write, like arrays.
-    Map(std::sync::Arc<std::collections::BTreeMap<MapKey, (Value, Value)>>),
+    /// `Map[K, V]`, gone over in key order. Shared and copied on write, like
+    /// arrays.
+    Map(std::sync::Arc<Map>),
     /// Raw bytes (`read_bytes`, `bytes([…])`): one byte each, shared and
     /// copied on write like arrays.
     Bytes(std::sync::Arc<Vec<u8>>),
@@ -452,28 +454,6 @@ impl Drop for EnumValue {
         if nested && stack_is_low() {
             let payload = std::mem::take(&mut self.payload);
             deep_recursion(|| drop(payload));
-        }
-    }
-}
-
-/// A map key: integers (any width, by value), `String`, `Bool`, or `Char`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MapKey {
-    Bool(bool),
-    Int(i128),
-    Char(u32),
-    String(Text),
-}
-
-impl MapKey {
-    /// The key for `v`, or `None` for a value that cannot be a key.
-    pub fn of(v: &Value) -> Option<MapKey> {
-        match v {
-            Value::Bool(b) => Some(MapKey::Bool(*b)),
-            Value::Int { width, bits } => Some(MapKey::Int(int_to_i128(*width, *bits))),
-            Value::Char(c) => Some(MapKey::Char(*c)),
-            Value::String(s) => Some(MapKey::String(s.clone())),
-            _ => None,
         }
     }
 }

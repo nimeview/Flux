@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use flux_value::{ArithError, MapKey, Value};
+use flux_value::{ArithError, Value};
 
 /// Every method-only library function.
 pub const METHOD_FNS: &[&str] = &[
@@ -149,11 +149,8 @@ pub(crate) fn get_or(args: &[Value]) -> Option<Value> {
     let Value::Map(entries) = args.first()? else {
         return None;
     };
-    let found = MapKey::of(args.get(1)?).and_then(|k| entries.get(&k));
-    Some(found.map_or_else(
-        || args.get(2).cloned().unwrap_or(Value::Unit),
-        |e| e.1.clone(),
-    ))
+    let found = entries.get(args.get(1)?).or(args.get(2));
+    Some(found.cloned().unwrap_or(Value::Unit))
 }
 
 /// Runs a method-only library function that takes no function argument.
@@ -279,7 +276,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
             };
             ok(Value::array(
                 entries
-                    .values()
+                    .iter()
                     .map(|(k, v)| Value::tuple(vec![k.clone(), v.clone()]))
                     .collect(),
             ))
