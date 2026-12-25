@@ -22,7 +22,14 @@ derived buttons = row([button("-", Add(-1)), button("+", Add(1))])
 derived page: Element = column([title, buttons])
 ```
 
-Save it as `counter.fl` and run `flux serve counter.fl`. The page is at `http://127.0.0.1:8000`; load it again after an edit. [`flux build`](./tools.md#flux-build) makes a folder to put on a server.
+Pages run on a file of their own, `flux_web.wasm`. Build it once, in the folder with Flux's sources:
+
+```bash
+rustup target add wasm32-unknown-unknown
+scripts/build-web.sh
+```
+
+Save the program as `counter.fl` and run `flux serve counter.fl`. The page is at `http://127.0.0.1:8000`; load it again after an edit. [`flux build`](./tools.md#flux-build) makes a folder to put on a server.
 
 `page`, in the main file, is what the browser shows. It is an `Element`, made by calling functions and holding other elements. What `row` and `column` do is only to place elements side by side or one under another.
 

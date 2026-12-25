@@ -10,7 +10,7 @@ cd Flux
 cargo build --release -p flux_cli
 ```
 
-The compiler is then at `target/release/flux`. For a smaller, faster binary that takes several minutes to build, use `cargo build --profile dist -p flux_cli`, which puts it at `target/dist/flux`. Add either directory to your `PATH`, or copy the binary somewhere that already is.
+The compiler is then at `target/release/flux`. For a smaller, faster binary that takes several minutes to build, use `cargo build --profile dist -p flux_cli`, which puts it at `target/dist/flux`. Add either directory to your `PATH`, or copy the binary somewhere that already is. For [pages in the browser](./web.md), also run `scripts/build-web.sh`, and keep `flux_web.wasm` beside `flux`.
 
 ## Your first program
 

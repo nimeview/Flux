@@ -4,6 +4,10 @@ Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
+Flux 0.7 brings programs to the browser: pages are reactive values, and a program that does not use them runs as in 0.6. The web parts are experimental.
+
 ### Added
 
 - `flux_web`, a new crate, runs compiled programs in WebAssembly on the same VM: output, events, timers, and errors are those of `flux run`. `flux_driver::build_file` compiles a program without running it.
@@ -16,7 +20,6 @@ Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 - `flux fmt` breaks expressions that do not fit in 100 columns: arrays, tuples, call arguments, and struct fields go one per line with a comma after the last, a chain of method calls gets a line per call, and a long value `if` uses blocks. Before, only `match` was broken, and everything else was joined into one line of any length. The width of a `match` now includes what stands before it on its line. Running `flux fmt --check` on code formatted by 0.6 can therefore report long lines.
 - `flux fmt` keeps comments between the items of a list and the method calls of a chain, where it refused the file before.
 - `flux_std::platform` has the clocks and the output of the library. On `wasm32` the host must give them; before, `now()` and timers stopped the program there and `println` did nothing.
-
 - `web` is a library module, so `import web` no longer reads a file `web.fl` beside the program. The warning E035 says so where there is one.
 - Runtime traces name a method with its type, `Point.length`, not by its internal name.
 

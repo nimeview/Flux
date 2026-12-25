@@ -27,7 +27,7 @@ cargo build --profile dist -p flux_cli
 cd editors/vscode
 npm install
 npx vsce package
-code --install-extension flux-lang-0.6.0.vsix
+code --install-extension flux-lang-0.7.0.vsix
 ```
 
 The extension finds `flux` in `target/dist`, `target/release`, or `target/debug` of the open folder, and then on your `PATH`. For projects outside this repository, put the binary on your `PATH` or set `flux.path`.

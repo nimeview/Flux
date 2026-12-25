@@ -1,33 +1,48 @@
-# What changed in 0.6
+# What changed in 0.7
 
-Flux 0.6 is about speed. The language and the library are those of 0.5: programs give the same results, errors, and traces, only sooner. The full list is in `CHANGELOG.md` at the root of the repository.
+Flux 0.7 brings programs to the browser. The language is that of 0.6, and programs that do not use the new parts run as before. The full list is in `CHANGELOG.md` at the root of the repository.
 
-## Faster programs
+## Pages
 
-Programs run on a new virtual machine. Values are half as large, maps find a key by its hash, and memory a program is done with is used again at once. Times in milliseconds for the programs of the comparison study, on one computer:
+A web page is a reactive value named `page`. Events change the data, and the browser shows what is different:
 
-| Program | 0.5 | 0.6 | 0.6 with `--jit` |
-|---|---|---|---|
-| fib | 955 | 108 | 39 |
-| spectral-norm | 2346 | 289 | 69 |
-| nbody | 7064 | 756 | 132 |
-| fannkuch | 7271 | 531 | 141 |
-| binary-trees | 31503 | 4071 | 2035 |
-| maps | 351 | 91 | 91 |
-| strings | 244 | 91 | 91 |
+```flux
+import web { Element, column, text, button }
 
-Reactive programs gain too. The study's four scenarios, which send many events through derived values, handlers, and watches, take 1.6 to 3.8 times less time. Checking a program takes as long as before.
+event Add
 
-## The JIT
+let mut count = 0
 
-`flux run --jit` is still experimental and has to be asked for, but it is a different compiler. It starts when code has run for long, also in the middle of a loop, so short programs do not wait for it. Besides numbers it compiles arrays, structs, enums, `Option`, and `Result`, in functions, handlers, watches, and derived values. Most string and map work gains nothing from it and stays on the virtual machine.
+on Add {
+    count += 1
+}
 
-In 0.5, `--jit` could make a program slower, reactive ones above all. None of the programs above does noticeably worse with it now. `flux run --jit --verbose` shows what was compiled.
+derived page: Element = column([text("Count: {count}"), button("Add one", Add())])
+```
+
+`flux serve counter.fl` shows it on your computer. `flux build --target web counter.fl` writes a folder for any server of files. There are texts, buttons, links, pictures, input fields, checkboxes, and any other element of HTML that cannot run code. [Pages in the browser](./web.md) explains them.
+
+The names come from the new library module `web`. A program that does not import it is compiled as before. Pages are experimental: they may change in later versions.
+
+## Programs without a page
+
+`flux build` and `flux serve` also take a program that only prints: its output goes to the browser's console. It runs on the same virtual machine as `flux run`, so results, errors, and traces are the same. There are no files, processes, or `extern fn` in a browser.
+
+## The formatter
+
+`flux fmt` breaks an expression that does not fit in 100 columns: the items of a list go one per line, and so do the calls of a chain. Before, a page became one long line. Comments between the items are kept. See [`flux fmt`](./tools.md#flux-fmt).
+
+## The editor
+
+- Hovering over a function imported from another module shows its type.
+- After a dot in an unfinished line, members are offered also in programs that import modules.
 
 ## Changed behavior
 
-- A function with a `mut` parameter whose last line calls a component's method (`c.bump(2)`) no longer stops with an internal error.
-- Two kinds of extreme code are refused before the program starts: more than 255 values passed at once to an event, a component, or a function held in a value, and a function that assigns more than 256 different parts of values, such as fields. See the limits in `SPEC.md`.
-- The Rust API for embedding Flux changed in several places; the changelog lists them.
+- `import web` means the library module. A file `web.fl` of your own is no longer found under that name; the compiler warns (E035). Rename the file.
+- `flux fmt --check` can report files that 0.6 formatted, where a line is too long. Run `flux fmt --write` on them.
+- Traces name a method with its type, as in `Point.length`.
+- `flux wasm`, which always failed, is gone.
+- If you use Flux's Rust crates on `wasm32`, the host must now provide the clocks and the output; the changelog has the details.
 
-[What changed in 0.5](./whats-new-0.5.md) is still available.
+[What changed in 0.6](./whats-new-0.6.md) is still available.

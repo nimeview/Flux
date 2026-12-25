@@ -457,6 +457,20 @@ Against CPython on the same machine, measured apart from the table above without
 
 What made the difference, in the order it was done: flat register bytecode instead of a walk over nested IR; 16-byte values; machine code from that bytecode; maps by hash instead of a B-tree, whose lookups cost more branch misses with each key; holder counts without atomic instructions, which were 10–20% of the time in strings and binary-trees; and reuse of small blocks by `flux` itself (`flux_cli/src/blocks.rs`), which takes 25% off strings, 14% off binary-trees on the VM, and 22% with `--jit`. jemalloc, tcmalloc, and mimalloc were tried in its place and each slowed maps.
 
+## Pages in 0.7 (2026-12-25)
+
+Same machine, Chromium, release build. Median time of an event sent by a script, first in Flux and `flux.js` together, then with the layout the browser does after it. "Counter rows" is a page of 1000 components with a button each, "To-do list" is `flux_web/programs/pages/todo.fl` with 1000 items.
+
+| Event | Flux | With layout |
+|-------|------|-------------|
+| Counter rows: one changes | 1.0 ms | 4.3 ms |
+| Counter rows: all are reversed | 5.5 ms | 31.7 ms |
+| To-do list: a letter in a title | 2.5 ms | 6.6 ms |
+| To-do list: a checkbox | 2.9 ms | 5.6 ms |
+| To-do list: a letter in the new item | 0.9 ms | 3.1 ms |
+
+The first press after loading took 15.7 ms with layout, and one of 50 letters 65 ms. The to-do page downloads 313 KB in gzip, 305 KB of it `flux_web.wasm`. Programs without `import web` retire as many instructions as in 0.6: at most 0.1% more in fib, strings, maps, nbody, and the four reactive scenarios. In 9 runs beside other work, fib took 3% more processor time and maps 2%, which equal instruction counts leave to the placement of code or to noise.
+
 ## Findings
 
 1. **Arrays were copied quadratically (fixed).** `Value::Array(Vec<Value>)` has full value semantics, so every read of a local array (`len(xs)`, `get(xs, i)`, passing it to a function) deep-clones it, nested structs included. `xs = push(xs, v)` copies it as well, because the old value is still held by `xs` during the call. Doubling the size roughly quadruples the time, for building (`push`: 500 → 0.3 s, 1,000 → 0.9 s, 2,000 → 3.6 s) and for indexed scanning (1,000 → 1.1 s, 2,000 → 4.2 s). Fix:

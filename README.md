@@ -67,7 +67,7 @@ cd my_app
 
 ## Status
 
-Version 0.6.0 ([what changed](docs/flux/src/whats-new.md)). The language surface is stable on Linux and macOS, while the JIT, `flux build`, `flux serve`, and `flux migrate` are experimental. There is no package registry yet, only local path dependencies. See [Status and limits](docs/flux/src/status.md).
+Version 0.7.0 ([what changed](docs/flux/src/whats-new.md)). The language surface is stable on Linux and macOS, while the JIT, web pages (`flux build`, `flux serve`, the module `web`), and `flux migrate` are experimental. There is no package registry yet, only local path dependencies. See [Status and limits](docs/flux/src/status.md).
 
 ## Working on Flux
 
