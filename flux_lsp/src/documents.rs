@@ -108,21 +108,30 @@ impl DocumentStore {
         self.docs.get(uri).map(|d| d.text.as_str())
     }
 
+    /// The other open buffers: imports read them, not the possibly older files.
+    fn overlay(&self, uri: &Url) -> HashMap<PathBuf, String> {
+        self.docs
+            .iter()
+            .filter(|(open, _)| *open != uri)
+            .filter_map(|(open, doc)| {
+                Some((canonical(&open.to_file_path().ok()?), doc.text.clone()))
+            })
+            .collect()
+    }
+
+    /// Analyzes `text` as if it were the contents of `uri`, keeping nothing.
+    pub fn analyze_as(&self, uri: &Url, text: &str) -> DocAnalysis {
+        let path = uri.to_file_path().ok();
+        analyze_document_with(path.as_deref(), text, self.overlay(uri))
+    }
+
     /// Returns cached analysis when neither the document text nor any imported
     /// file it read has changed since the last compile. Failed resolutions are
     /// never reused: a missing import may appear on disk at any time.
     pub fn analyze(&mut self, uri: &Url) -> Option<DocAnalysis> {
         let text = self.docs.get(uri)?.text.clone();
         let hash = content_hash(&text);
-        // Imports read the editor's buffers, not the possibly older files.
-        let overlay: HashMap<PathBuf, String> = self
-            .docs
-            .iter()
-            .filter(|(open, _)| *open != uri)
-            .filter_map(|(open, doc)| {
-                Some((canonical(&open.to_file_path().ok()?), doc.text.clone()))
-            })
-            .collect();
+        let overlay = self.overlay(uri);
         let hash_of = |path: &Path| match overlay.get(&canonical(path)) {
             Some(text) => Some(content_hash(text)),
             None => file_hash(path),

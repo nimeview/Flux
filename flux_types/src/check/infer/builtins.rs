@@ -802,7 +802,7 @@ fn infer_map_arg(
 }
 
 /// Type-check `arg` against `expected` (a map key or value); its type.
-fn check_arg(
+pub(super) fn check_arg(
     ctx: &TypeCheckContext,
     arg: Option<&HirExpr>,
     expected: &Type,

@@ -835,7 +835,31 @@ pub(super) fn check_stmt(
             }
         },
         HirStmt::Expr(expr) => {
-            let _ = infer_expr(ctx, expr, scope, names, source, diagnostics);
+            let found = infer_expr(ctx, expr, scope, names, source, diagnostics);
+            // `Add(1)` for `emit Add(1)` would do nothing. As the last line
+            // of a function that returns one, it is the result.
+            if let (HirExpr::Call { callee, span, .. }, Some(action)) = (expr, &ctx.action) {
+                let event = match callee.as_ref() {
+                    HirExpr::Ident { symbol, .. } => match scope.get(symbol) {
+                        Some(Type::Event(_)) => crate::check::util::lookup_name(names, *symbol),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let result = ctx.fn_return.borrow().as_ref().map(unwrap_value_type);
+                if let Some(event) = event.filter(|_| result.as_ref() != Some(action)) {
+                    let event = flux_value::binding_display_name(event);
+                    let event = event.rsplit('.').next().unwrap_or(&event);
+                    diagnostics.push(FluxError::TypeMismatchWithHelp {
+                        expected: "a statement".into(),
+                        found: "an Action that nothing uses".into(),
+                        span: span_to_miette(*span),
+                        source_id: span.source,
+                        help: format!("to send the event now, write `emit {event}(…)`"),
+                    });
+                }
+            }
+            let _ = found;
         }
         HirStmt::Return(r) => {
             let found = match &r.value {

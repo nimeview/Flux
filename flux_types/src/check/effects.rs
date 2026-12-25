@@ -497,6 +497,13 @@ impl Scanner<'_> {
                         args.iter().for_each(|a| self.expr(a, runs));
                         return;
                     }
+                    // An action: its values go where `emit`'s would, later.
+                    if self.program.is_event(*symbol) {
+                        let parts: Vec<Held> = args.iter().map(|a| self.held(a)).collect();
+                        merge(&mut self.flow.emitted, HashMap::from([(*symbol, parts)]));
+                        args.iter().for_each(|a| self.expr(a, false));
+                        return;
+                    }
                 }
                 let ran = match callee.as_ref() {
                     HirExpr::Ident { symbol, .. } => targets(*symbol, &self.aliases),

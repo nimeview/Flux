@@ -138,10 +138,15 @@ pub(super) fn eval_const(expr: &Option<IrValue>) -> Option<RuntimeValue> {
     expr.as_ref().map(to_runtime)
 }
 
-/// A function's name as the source wrote it (`__mod_1__f`, `__closure_0`).
+/// A function's name as the source wrote it (`__mod_1__f`, `__closure_0`);
+/// a method's with its type, `Element.class`.
 pub(super) fn display_fn_name(name: &str) -> String {
     if name.starts_with("__closure_") {
         return "<closure>".to_string();
+    }
+    if let Some(method) = name.strip_prefix("__impl__") {
+        let method = flux_value::type_display_name(method);
+        return method.replacen('_', ".", 1);
     }
     match name
         .strip_prefix("__mod_")

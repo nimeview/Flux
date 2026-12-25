@@ -84,6 +84,8 @@ pub struct TypeCheckContext {
     /// See `flux_hir::HirProgram::if_value_matches`.
     pub(crate) if_value_matches: std::collections::HashSet<flux_diagnostics::Span>,
     pub(crate) captured_call_sites: std::collections::HashSet<flux_diagnostics::Span>,
+    /// The type of an action, in a program that imports `web`.
+    pub(crate) action: Option<Type>,
     pub(crate) deferred_writes: HashMap<flux_diagnostics::Span, flux_diagnostics::FluxError>,
     /// Where each symbol is declared, for diagnostics about pattern bindings.
     pub(crate) symbol_spans: HashMap<SymbolId, flux_diagnostics::Span>,
@@ -281,6 +283,9 @@ impl TypeCheckContext {
         ctx.extension_sources = program.extension_sources.clone();
         ctx.builtin_ids = program.builtin_ids.clone();
         ctx.file_imports = program.file_imports.clone();
+        ctx.action = program
+            .web_type("Action")
+            .and_then(|name| ctx.user_type(&name).cloned());
         ctx.builtin_symbols = program
             .symbols
             .iter()

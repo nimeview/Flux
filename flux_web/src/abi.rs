@@ -72,6 +72,21 @@ pub extern "C" fn flux_run_timers() {
     with_page((), Page::run_timers);
 }
 
+/// The element with this number was pressed.
+#[no_mangle]
+pub extern "C" fn flux_click(id: u32) {
+    with_page((), |page| page.click(id));
+}
+
+/// Makes the changes to the page since the last call the text; 0 when there
+/// are none.
+#[no_mangle]
+pub extern "C" fn flux_changes() -> i32 {
+    let changes = with_page(String::new(), Page::take_changes);
+    with(|state| state.text = changes);
+    with(|state| i32::from(!state.text.is_empty()))
+}
+
 /// The exit status so far, as `flux run` would give it.
 #[no_mangle]
 pub extern "C" fn flux_status() -> i32 {

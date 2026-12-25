@@ -73,6 +73,22 @@ fn write_value(out: &mut String, value: &Value) {
             }
             out.push(')');
         }),
+        // An action is written like the event it sends: `Add(1)`.
+        Value::UserStruct(s) if &*s.type_name == ACTION_TYPE => {
+            if let Some(Value::String(event)) = s.fields.get("event") {
+                out.push_str(&binding_display_name(event));
+            }
+            out.push('(');
+            if let Some(Value::Array(values)) = s.fields.get("values") {
+                for (i, value) in values.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_value(out, value);
+                }
+            }
+            out.push(')');
+        }
         Value::UserStruct(s) => deep_recursion(|| {
             out.push_str(type_display_name(&s.type_name));
             write_fields(out, &s.fields);
@@ -142,6 +158,10 @@ fn float_text(f: f64) -> String {
 
 /// The type name a tuple value carries (the compiler's `flux_hir::TUPLE`).
 pub const TUPLE_TYPE: &str = "\0tuple";
+
+/// The type name an action carries: fields `event`, `values`, and `receiver`,
+/// the number of the instance whose event it is.
+pub const ACTION_TYPE: &str = "\0action";
 
 /// The struct name a struct variant's fields carry (the compiler's
 /// `flux_hir::VARIANT_FIELDS`).

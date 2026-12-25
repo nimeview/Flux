@@ -1,0 +1,108 @@
+// The library module `web`: a page as a value.
+//
+//     import web { Element, column, text, button }
+//
+//     event Add()
+//     let mut n = 0
+//     on Add() { n = n + 1 }
+//
+//     derived page: Element = column([text("{n}"), button("Add", Add())])
+//
+// `flux build --target web` shows the `page` of the main file. Under
+// `flux run` and `flux test` it is a value like any other.
+
+/// An event to send later, when something on the page happens: the event's
+/// name with its values, `Add(1)`.
+pub struct Action {
+    event: String,
+}
+
+/// A part of a page.
+pub struct Element {
+    tag: String,
+    key: String,
+    text: String,
+    attributes: Map[String, String],
+    children: [Element],
+    click: Option[Action],
+}
+
+fn made(tag: String, value: String, children: [Element]) -> Element {
+    Element {
+        tag: tag,
+        key: "",
+        text: value,
+        attributes: Map::new(),
+        children: children,
+        click: None,
+    }
+}
+
+/// A piece of text.
+pub fn text(value: String) -> Element {
+    made("span", value, [])
+}
+
+/// A heading; `level` is from 1, the largest, to 6.
+pub fn heading(level: Int, value: String) -> Element {
+    made("h{level.clamp(1, 6)}", value, [])
+}
+
+/// Elements one under another.
+pub fn column(children: [Element]) -> Element {
+    made("div", "", children).class("column")
+}
+
+/// Elements side by side.
+pub fn row(children: [Element]) -> Element {
+    made("div", "", children).class("row")
+}
+
+/// A button that sends `action` when it is pressed.
+pub fn button(label: String, action: Action) -> Element {
+    made("button", label, []).attribute("type", "button").on_click(action)
+}
+
+/// A link to `url`.
+pub fn link(label: String, url: String) -> Element {
+    made("a", label, []).attribute("href", url)
+}
+
+/// A picture; `description` is for those who cannot see it.
+pub fn image(url: String, description: String) -> Element {
+    made("img", "", []).attribute("src", url).attribute("alt", description)
+}
+
+/// Any other element of HTML: `element("ul", items)`.
+pub fn element(tag: String, children: [Element]) -> Element {
+    made(allowed_element(tag), "", children)
+}
+
+impl Element {
+    /// Adds a class, for `style.css`.
+    fn class(self, name: String) -> Element {
+        let before = self.attributes.get("class").unwrap_or("")
+        self.attribute("class", if before == "" { name } else { "{before} {name}" })
+    }
+
+    /// Sets an attribute of the HTML element.
+    fn attribute(self, name: String, value: String) -> Element {
+        let mut out = self
+        out.attributes[allowed_attribute(name)] = value
+        out
+    }
+
+    /// Sends `action` when the element is pressed.
+    fn on_click(self, action: Action) -> Element {
+        let mut out = self
+        out.click = Some(action)
+        out
+    }
+
+    /// Names a row of a list, so that it stays itself when the list changes.
+    fn key(self, name: String) -> Element {
+        let mut out = self
+        out.key = name
+        out
+    }
+}

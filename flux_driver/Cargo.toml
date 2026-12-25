@@ -12,6 +12,7 @@ flux_types = { path = "../flux_types" }
 flux_ir = { path = "../flux_ir" }
 flux_runtime = { path = "../flux-runtime" }
 flux_resolve = { path = "../flux_resolve" }
+flux_std = { path = "../flux_std" }
 sha2 = "0.10"
 bincode = "1.3"
 stacker = "0.1"
@@ -19,6 +20,3 @@ stacker = "0.1"
 [features]
 default = []
 jit = ["flux_runtime/jit"]
-
-[dev-dependencies]
-flux_std = { path = "../flux_std" }

@@ -1433,6 +1433,9 @@ fn infer_mono_type(
             let HirExpr::Ident { symbol, .. } = callee.as_ref() else {
                 return None;
             };
+            if program.is_event(*symbol) {
+                return resolve_type_name(&program.web_type("Action")?, program);
+            }
             let name = program.names.get(symbol).map(String::as_str)?;
             match name {
                 // `base with { ... }` has the base's type.

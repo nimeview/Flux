@@ -39,7 +39,7 @@ parse → HIR → monomorphize → typecheck → resolve method calls → IR →
 | `flux_resolve` | Multi-file import resolution | `lib.rs` |
 | `flux_fmt` | Source formatter (AST → source) | `lib.rs` |
 | `flux_lsp` | LSP server (diagnostics, hover, completion, format, symbols, rename) | `server.rs`, `analysis.rs` |
-| `flux_web` | Runs compiled programs in a browser: the VM on `wasm32`, and its JavaScript | `page.rs`, `abi.rs`, `js/flux.js` |
+| `flux_web` | Runs compiled programs in a browser: the VM on `wasm32`, and its JavaScript | `page.rs`, `dom.rs`, `abi.rs`, `js/flux.js` |
 | `flux_diagnostics` | Spans, miette error types E000–E036 | `error.rs`, `lib.rs` |
 | `flux_driver` | Unified compile pipeline + IR cache | `pipeline.rs`, `cache.rs`, `options.rs` |
 | `flux_cli` | CLI binary, REPL, project init | `main.rs`, `repl.rs`, `manifest.rs`, `web.rs`, `serve.rs`, `blocks.rs` |
@@ -69,6 +69,8 @@ The runtime (`flux-runtime`) keeps the graph in `graph.rs` and runs programs in 
 **Timers and hosts.** `flux-runtime/src/exec/timers.rs` implements timers, the event loop, and the host API. `Host::function` provides an `extern fn`; `EventSender::send` queues an event from another thread. `run_event_loop` delivers queued events in order and runs due timers, each as one batch. `stopped`, `next_timer_in`, and `run_due_timers` let a host drive time itself.
 
 **The browser.** `flux_driver::build_file` compiles a program without running it, and `flux_web` runs the result on the same VM, built for `wasm32-unknown-unknown` with the `web` profile. There is no compiler and no JIT in it. `flux_std::platform` has the clocks and the output: on `wasm32` they are imports from the module `flux`, which `flux_web/js/flux.js` gives, so any other host of the crates on `wasm32` must give them too. A browser's stack cannot grow, so `stacker` does nothing there: ordinary calls still go 10,000 deep, but events and callbacks nested in each other by thousands fill it, which `flux.js` reports as a runtime error. `flux build` and `flux serve` (`flux_cli/src/web.rs`, `serve.rs`) put a page together from the program, `flux.js`, which is part of `flux`, and `flux_web.wasm`, which is not; they accept a `flux_web.wasm` that has the mark of the same sources (`WEB_RUNTIME_MARK`). Nothing in a page may tell where it was built: `web.rs` shortens the sources' paths and `build-web.sh` those of Rust's own. `scripts/check-web.sh` compares the repository's programs with `flux run`; what only the web needs checked is in `flux_web/programs`.
+
+**Pages.** The library module `web` is `flux_std/src/web.fl`, part of the compiler (`flux_std::flux_module`). The module loader reads it like any other file, under the path `<flux>/web.fl`, which is on no disk. `HirProgram.web_module` tells later passes it is there: only then is a call of an event an action (`Type` `Action`, runtime struct `flux_value::ACTION_TYPE`, made by `Executor::make_action` and sent by `send_action`). `flux_std::html` says what a page may contain. The module checks names of elements and attributes, and as the fields of `Element` are private, nothing gets around it; `flux_web/src/dom.rs` checks addresses. That file compares the new `page` with the one shown and gives `flux.js` a list of changes; its random test applies them to a model and compares with the page drawn from nothing.
 
 Statements carry their source location in `StmtBlock.locs`, beside the statements rather than between them, because only a runtime error reads it. `SourceMap` turns a location into a path, line, and column.
 

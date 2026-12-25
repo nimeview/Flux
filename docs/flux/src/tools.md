@@ -40,7 +40,7 @@ flux build --target web app.fl --out site
 
 Makes a web page of the program: a folder with `index.html`, `flux.js`, `flux_web.wasm`, and `app.flxc`, the compiled program. Any server that gives out files can host it. The program is compiled and checked but not run: its modules and `main` start when the page is opened.
 
-It behaves there as under `flux run`. What it prints goes to the browser's console, and timers run while the page is open. A runtime error stops the program and is shown above the page. A program cannot draw on the page yet.
+It behaves there as under `flux run`. What it prints goes to the browser's console, and timers run while the page is open. A runtime error stops the program and is shown above the page. A program shows elements with the library module [`web`](#the-web-module).
 
 A `style.css` beside the program is copied and linked. An `index.html` there is used in place of the usual one; it must contain `<script type="module" src="flux.js"></script>`. Files of these names in the folder are replaced, others stay. The program's own folder is refused.
 
@@ -56,6 +56,42 @@ flux serve app.fl --port 3000
 ```
 
 Shows the same page at `http://127.0.0.1:8000/`, to this computer only, and writes no files. The program is compiled again each time the page is loaded, so after a change reload it. Its errors are printed in the terminal. Browsers do not run a page like this from a file opened by itself, so use `flux serve` to look at one.
+
+### The web module
+
+```flux
+import web { Element, column, row, heading, button }
+
+event Add(amount: Int)
+
+let mut count = 0
+
+on Add(amount) {
+    count = count + amount
+}
+
+derived page: Element = column([heading(1, "Count: {count}"), row([button("-", Add(-1)), button("+", Add(1))])])
+```
+
+The page is the value `page` of the main file. When it changes, only what differs changes in the browser. A program that imports `web` needs a `page: Element` to be built; one that does not only writes to the console.
+
+| Name | What it makes |
+| --- | --- |
+| `text(value)` | text |
+| `heading(level, value)` | a heading, from 1 to 6 |
+| `column(children)`, `row(children)` | elements one under another, or side by side |
+| `button(label, action)` | a button |
+| `link(label, url)`, `image(url, description)` | a link, a picture |
+| `element(tag, children)` | any other element of HTML |
+| `.class(name)`, `.attribute(name, value)` | the element with one more class, or with an attribute |
+| `.on_click(action)` | the element, sending an event when pressed |
+| `.key(name)` | the element as a named row of a list: it stays itself when rows come, go, or move |
+
+`Add(1)` is an `Action` here: the event is sent when the button is pressed. Write `emit Add(1)` to send it now. A component's action goes to the instance that made it, and does nothing once that instance is gone. If one element with an action is inside another, the inner one takes the press.
+
+Text is always shown as text. The elements `script`, `style`, `iframe`, `object`, `embed`, `base`, `meta`, and `link`, and the attributes `on…` and `srcdoc`, are a runtime error. An address must be relative or start with `http:`, `https:`, or `mailto:` (`data:image/` works for pictures); any other is left out, with a warning in the console.
+
+Under `flux run` and `flux test` a page is a value like any other, so tests can compare pages without a browser. In a browser it goes into the element with `id="page"` if your own `index.html` has one, and otherwise at the end of the document. There are no input fields yet.
 
 ## flux explain
 

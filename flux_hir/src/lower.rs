@@ -662,6 +662,7 @@ fn lower_program_inner(
             root_types: HashMap::new(),
             root_qualified_types: HashMap::new(),
             extension_sources: symbols.extension_sources.clone(),
+            web_module: linked.and_then(web_module),
             file_imports: linked.map(file_imports).unwrap_or_default(),
         };
         check_unused_bindings(&hir, diagnostics);
@@ -669,6 +670,15 @@ fn lower_program_inner(
         crate::results::check_unused_results(&hir, diagnostics);
         Some(hir)
     }
+}
+
+/// The index of the library module `web`.
+fn web_module(linked: &LinkedProgram) -> Option<usize> {
+    let (file, _) = flux_std::flux_module("web")?;
+    linked
+        .modules
+        .iter()
+        .position(|m| m.path == std::path::Path::new(file))
 }
 
 /// A type whose every value must contain another value of itself has no

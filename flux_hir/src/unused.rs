@@ -52,7 +52,9 @@ pub fn check_unused_bindings(hir: &HirProgram, diagnostics: &mut DiagnosticBag) 
         if should_skip_unused_check(name) {
             continue;
         }
-        if used.contains(&binding.name) {
+        // What `flux build --target web` shows.
+        let page = name == "page" && hir.web_module.is_some();
+        if page || used.contains(&binding.name) {
             continue;
         }
         diagnostics.push_warning(FluxWarning::UnusedBinding {

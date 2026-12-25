@@ -178,6 +178,14 @@ pub(super) fn lower_module_items(
             bind_import(import, linked, symbols);
         }
         super::declare_prelude(symbols, &module.ast.items);
+        if flux_std::flux_module("web").is_some_and(|(file, _)| module.path == Path::new(file)) {
+            // What only this module can call.
+            for name in ["allowed_element", "allowed_attribute"] {
+                let id =
+                    symbols.hidden_builtin(&format!("\0{name}"), flux_diagnostics::Span::DUMMY);
+                symbols.reexport_alias(name, id, flux_diagnostics::Span::DUMMY);
+            }
+        }
 
         for item in &module.ast.items {
             match item {

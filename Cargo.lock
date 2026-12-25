@@ -801,6 +801,7 @@ dependencies = [
  "flux_driver",
  "flux_runtime",
  "flux_std",
+ "flux_value",
 ]
 
 [[package]]

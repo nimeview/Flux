@@ -641,6 +641,18 @@ A component's timer for one of its own events sends it to that instance. For exa
 
 `flux test` does not run timers.
 
+### Pages: the module `web`
+
+`web` is written in Flux and loads only where it is imported. It exports the types `Element` and `Action`, the functions `text`, `heading`, `column`, `row`, `button`, `link`, `image`, and `element`, and the methods `class`, `attribute`, `on_click`, and `key` of `Element`. All of them only make values, on every target.
+
+In a program that imports `web`, an event called as a value, `Add(1)`, is an `Action`: the event with its values, to be sent later. It sends nothing itself, so a derived value may make one. The values are checked as in `emit`. Two actions are equal when the event, the values, and the instance are. An action used as a statement is an error, "write `emit Add(…)`". Without `web`, calling an event is **E023** as before.
+
+An action of a component's own event goes to the instance that made it. It does not keep the instance alive, and is skipped once the instance is gone or after `stop()`. Each action sent is one batch.
+
+An element or attribute that could run code is the runtime error "not allowed on a page": `script`, `style`, `iframe`, `object`, `embed`, `base`, `meta`, `link`, and any name but lower-case letters, digits, and `-`; attributes `on…`, `srcdoc`, and other such names.
+
+With `flux build --target web` the main file of such a program must declare `page` with type `Element`; that binding counts as used (no E015). The browser shows it after `main`, and again after each batch of events. Elements keep their identity by place among the siblings with the same tag and key.
+
 ### Host functions: `extern fn`
 
 `extern fn name(params) -> T` declares a function provided by the host that runs the program. `pub extern fn` exports it. Its types are checked like a function's. A parameter cannot be `mut`.

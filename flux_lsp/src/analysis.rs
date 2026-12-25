@@ -390,11 +390,14 @@ fn live_completions(hir: &HirProgram, typed: &TypedProgram, name: &str) -> Vec<M
 }
 
 /// Member completion items after `.` from struct fields and trait impl methods.
+/// `analyze` checks the document with its unfinished line left out, for when
+/// `analysis` has no types because of that line.
 pub fn member_completions(
     analysis: &DocAnalysis,
     contents: &str,
     line: u32,
     character: u32,
+    analyze: impl FnOnce(&str) -> DocAnalysis,
 ) -> Vec<MemberCompletion> {
     let offset = position_to_offset(contents, line, character);
     if !dot_member_access(contents, offset) {
@@ -403,7 +406,7 @@ pub fn member_completions(
 
     let patched = patch_incomplete_member_access(contents, offset);
     let fresh = if analysis.typed.is_none() && patched != contents {
-        Some(analyze_document(None, &patched))
+        Some(analyze(&patched))
     } else {
         None
     };
@@ -597,7 +600,8 @@ fn patch_incomplete_member_access(contents: &str, offset: usize) -> String {
     if !out.is_empty() {
         out.push('\n');
     }
-    out.push_str("__flux_sink = 0");
+    // Parses at the top level and inside a function alike.
+    out.push_str("let __flux_sink = 0");
     if line_idx + 1 < lines.len() {
         out.push('\n');
         out.push_str(&lines[line_idx + 1..].join("\n"));
@@ -1167,13 +1171,17 @@ pub fn rename_occurrences(contents: &str, old_name: &str) -> Vec<(u32, u32, u32,
     edits
 }
 
-/// Hover range for a symbol name in `contents`.
+/// Hover range for a symbol name in `contents`; none for one declared in
+/// another file.
 pub fn hover_range_for_symbol(
     analysis: &DocAnalysis,
     contents: &str,
     word: &str,
 ) -> Option<(u32, u32, u32, u32)> {
     let loc = analysis.symbols.by_name.get(word)?;
+    if buffer_source_id(analysis).is_some_and(|here| here != loc.span.source) {
+        return None;
+    }
     span_to_lsp_range(contents, &loc.span, analysis)
 }
 
@@ -1234,7 +1242,7 @@ mod tests {
         assert!(analysis.typed.is_some(), "{:?}", analysis.diagnostics);
         let offset = position_to_offset(src, 2, 13);
         assert!(dot_member_access(src, offset));
-        let items = member_completions(&analysis, src, 2, 13);
+        let items = member_completions(&analysis, src, 2, 13, |text| analyze_document(None, text));
         let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(labels.contains(&"x"), "{labels:?}");
         assert!(labels.contains(&"y"), "{labels:?}");
@@ -1245,7 +1253,7 @@ mod tests {
         let src = "fn main() {\n    let xs = [3, 1]\n    let n = xs.len()\n}\n";
         let analysis = analyze_document(None, src);
         assert!(analysis.typed.is_some(), "{:?}", analysis.diagnostics);
-        let items = member_completions(&analysis, src, 2, 15);
+        let items = member_completions(&analysis, src, 2, 15, |text| analyze_document(None, text));
         let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(labels.contains(&"sorted"), "{labels:?}");
         assert!(labels.contains(&"push"), "{labels:?}");
@@ -1257,7 +1265,7 @@ mod tests {
         let src = "trait Display { fn to_string(x: Int) -> String; }\nimpl Display for Int { fn to_string(self: Int) -> String { \"i\" } }\nlet msg = (42).to_string()\n";
         let analysis = analyze_document(None, src);
         assert!(analysis.typed.is_some(), "{:?}", analysis.diagnostics);
-        let items = member_completions(&analysis, src, 2, 14);
+        let items = member_completions(&analysis, src, 2, 14, |text| analyze_document(None, text));
         let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(labels.contains(&"to_string"), "{labels:?}");
     }

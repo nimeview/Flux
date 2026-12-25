@@ -18,6 +18,7 @@ pub fn os_signature(name: &str) -> Option<(Vec<Type>, Type)> {
         "read_stdin" | "current_dir" => (vec![], result(s())),
         "read_bytes" => (vec![s()], result(Type::Bytes)),
         "write_bytes" => (vec![s(), Type::Bytes], result(Type::Unit)),
+        "\0allowed_element" | "\0allowed_attribute" => (vec![s()], s()),
         "bytes" => (vec![Type::Array(Box::new(Type::Int))], Type::Bytes),
         "env_var" => (vec![s()], option(s())),
         "list_dir" => (vec![s()], result(Type::Array(Box::new(s())))),

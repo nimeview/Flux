@@ -1568,3 +1568,40 @@ fn completion_leaves_out_another_modules_private_fields() {
     assert!(!items.contains("\"label\":\"balance\""), "{items}");
     shutdown(&client, handle);
 }
+
+/// The library module `web` is written in Flux: its names work like those of
+/// a program's own module, but there is no file to go to or to edit.
+#[test]
+fn names_of_the_web_module_are_known() {
+    let (client, handle) = start_server();
+    let text = "import web { Element, text }\n\nevent Add(n: Int)\n\nderived page: Element = text(\"a\").on_click(Add(1))\n\nderived other = page.\n";
+    let clean = text.replace("\nderived other = page.\n", "");
+    did_open(&client, &clean);
+    let shown = recv_diagnostics(&client);
+    assert!(shown.diagnostics.is_empty(), "{:?}", shown.diagnostics);
+
+    let hover = ask(&client, 2, "textDocument/hover", at(4, 25));
+    let shown = hover["contents"]["value"].as_str().unwrap();
+    assert!(shown.contains("text: fn(String) -> Element"), "{hover}");
+    assert!(hover["range"].is_null(), "declared elsewhere: {hover}");
+    let definition = ask(&client, 3, "textDocument/definition", at(4, 25));
+    assert!(definition.is_null(), "{definition}");
+    let mut rename = at(4, 25);
+    rename["newName"] = "renamed".into();
+    let rename = ask(&client, 4, "textDocument/rename", rename);
+    assert!(rename.is_null(), "{rename}");
+
+    change_full(&client, test_uri(), 2, text);
+    let _ = recv_diagnostics(&client);
+    let found = labels(&ask(&client, 5, "textDocument/completion", at(6, 21)));
+    assert!(found.iter().any(|l| l == "on_click"), "{found:?}");
+    assert!(!found.iter().any(|l| l == "tag"), "private: {found:?}");
+
+    // The same inside a function, for a value of the library.
+    let text = "import web { text }\n\nfn main() {\n    let xs = [1]\n    xs.\n}\n";
+    change_full(&client, test_uri(), 3, text);
+    let _ = recv_diagnostics(&client);
+    let found = labels(&ask(&client, 6, "textDocument/completion", at(4, 7)));
+    assert!(found.iter().any(|l| l == "sorted"), "{found:?}");
+    shutdown(&client, handle);
+}

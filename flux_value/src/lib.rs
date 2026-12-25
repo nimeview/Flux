@@ -14,7 +14,7 @@ pub use arith::{
     negate, promote_int, values_equal, ArithError, BitOp, NumOp,
 };
 pub use display::{
-    binding_display_name, render, type_display_name, TUPLE_TYPE, VARIANT_FIELDS_TYPE,
+    binding_display_name, render, type_display_name, ACTION_TYPE, TUPLE_TYPE, VARIANT_FIELDS_TYPE,
 };
 pub use limits::{concat_strings, int_range, MAX_CALL_DEPTH, MAX_COLLECTION_LEN, MAX_STRING_LEN};
 pub use map::Map;

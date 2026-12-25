@@ -89,17 +89,21 @@ fn shorten_paths(files: &mut [(u32, String, Vec<u32>)]) {
             .map(|c| c.as_os_str().to_owned())
             .collect()
     };
-    let shared = files
-        .iter()
-        .map(|(_, path, _)| folders(path))
-        .reduce(|a, b| {
-            let same = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
-            a[..same].to_vec()
-        });
+    // The library's own files are in no folder.
+    let on_disk = |path: &str| Path::new(path).is_absolute();
+    let mut files: Vec<&mut String> = files
+        .iter_mut()
+        .map(|(_, path, _)| path)
+        .filter(|path| on_disk(path))
+        .collect();
+    let shared = files.iter().map(|path| folders(path)).reduce(|a, b| {
+        let same = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+        a[..same].to_vec()
+    });
     let shared = shared.map_or(0, |folders| folders.len());
-    for (_, path, _) in files {
+    for path in &mut files {
         let rest: PathBuf = Path::new(path.as_str()).components().skip(shared).collect();
-        *path = rest.to_string_lossy().into_owned();
+        **path = rest.to_string_lossy().into_owned();
     }
 }
 

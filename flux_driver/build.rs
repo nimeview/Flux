@@ -31,7 +31,7 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
             collect(&path, out);
         } else if matches!(
             path.extension().and_then(|e| e.to_str()),
-            Some("rs" | "pest")
+            Some("rs" | "pest" | "fl")
         ) {
             out.push(path);
         }

@@ -103,11 +103,27 @@ pub struct HirProgram {
     pub extension_sources: std::collections::HashMap<SymbolId, flux_diagnostics::SourceId>,
     /// Symbols of the library functions methods on library values call.
     pub builtin_ids: std::collections::HashMap<String, SymbolId>,
+    /// The module index of the library module `web`, if the program has it.
+    pub web_module: Option<usize>,
     /// The files each file imports.
     pub file_imports: std::collections::HashMap<
         flux_diagnostics::SourceId,
         std::collections::HashSet<flux_diagnostics::SourceId>,
     >,
+}
+
+impl HirProgram {
+    /// The internal name of type `name` of the library module `web`; none in
+    /// a program that does not import it.
+    pub fn web_type(&self, name: &str) -> Option<String> {
+        self.web_module.map(|i| format!("__mod_{i}__{name}"))
+    }
+
+    /// Whether `symbol` is an event, whose call as a value is an action.
+    pub fn is_event(&self, symbol: SymbolId) -> bool {
+        let symbol = self.symbols.get(&symbol);
+        symbol.is_some_and(|s| s.kind == crate::symbol::SymbolKind::Event)
+    }
 }
 
 #[derive(Debug, Clone)]

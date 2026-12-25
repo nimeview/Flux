@@ -328,11 +328,58 @@ pub fn build_file(path: &Path) -> Result<Built, CompileFailed> {
             diagnostics,
         ));
     }
+    if let Some(error) = page_problem(&artifacts) {
+        diagnostics.push(error);
+        return Err(CompileFailed::new(
+            artifacts.source,
+            artifacts.sources,
+            diagnostics,
+        ));
+    }
     Ok(Built {
         source: artifacts.source,
         sources: artifacts.sources,
         program,
         warnings: diagnostics.warnings,
+    })
+}
+
+/// A program for the browser that imports `web` has something to show: a
+/// `page` of type `Element` in its main file.
+fn page_problem(artifacts: &Artifacts) -> Option<FluxError> {
+    let element = artifacts.hir.web_type("Element")?;
+    if flux_std::target() != flux_std::Target::Web {
+        return None;
+    }
+    let source_id = artifacts.source.id;
+    let page = artifacts.hir.items.iter().find_map(|item| match item {
+        flux_hir::HirItem::Binding(b) => (artifacts.hir.names.get(&b.name)? == "page").then_some(b),
+        _ => None,
+    });
+    let (found, span) = match page {
+        Some(page) => {
+            let ty = artifacts.typed.types.get(&page.name)?;
+            let ty = ty.unwrap_reactive().unwrap_or(ty);
+            if matches!(ty, flux_types::Type::Struct { name, .. } if *name == element) {
+                return None;
+            }
+            (ty.display(), page.span)
+        }
+        None => {
+            let start = Span {
+                source: source_id,
+                start: 0,
+                end: 0,
+            };
+            ("no page".to_string(), start)
+        }
+    };
+    Some(FluxError::TypeMismatchWithHelp {
+        expected: "page: Element".into(),
+        found,
+        span: span_to_miette(span),
+        source_id,
+        help: "a program that imports `web` shows the `page` of its main file: `derived page: Element = …`".into(),
     })
 }
 

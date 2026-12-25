@@ -507,13 +507,15 @@ fn compute_hover(store: &mut DocumentStore, params: HoverParams) -> Option<Hover
 
     // A method or type function: found by position, as its internal name is
     // not the word under the cursor.
-    // A component's member (`n` in its body, `a.n` outside) likewise.
+    // A component's member (`n` in its body, `a.n` outside) and an imported
+    // name likewise.
     let method = analysis.as_ref().and_then(|a| {
         let id = crate::analysis::live_member_at(a, &text, offset, word).or_else(|| {
             crate::analysis::symbol_at_position(a, &text, position.line, position.character)
         })?;
         let name = a.hir.as_ref()?.names.get(&id)?;
-        if !(name.starts_with("__impl_") || name.starts_with("__live_") || name.contains("::")) {
+        let internal = ["__impl_", "__live_", "__mod_"];
+        if !(internal.iter().any(|p| name.starts_with(p)) || name.contains("::")) {
             return None;
         }
         let ty = a.typed.as_ref()?.types.get(&id)?;
@@ -575,7 +577,13 @@ fn compute_completion(store: &mut DocumentStore, params: CompletionParams) -> Ve
     let prefix = completion_prefix(&text, position.line, position.character);
 
     if let Some(analysis) = store.analyze(&uri) {
-        let member_items = member_completions(&analysis, &text, position.line, position.character);
+        let member_items = member_completions(
+            &analysis,
+            &text,
+            position.line,
+            position.character,
+            |text| store.analyze_as(&uri, text),
+        );
         if !member_items.is_empty() {
             return member_items
                 .into_iter()

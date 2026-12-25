@@ -12,3 +12,4 @@ crate-type = ["cdylib", "rlib"]
 flux_driver = { path = "../flux_driver" }
 flux_runtime = { path = "../flux-runtime" }
 flux_std = { path = "../flux_std" }
+flux_value = { path = "../flux_value" }

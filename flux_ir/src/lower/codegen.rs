@@ -232,6 +232,24 @@ fn emit_expr(expr: &HirExpr, program: &HirProgram, code: &mut Vec<Inst>) {
                     }
                 }
             }
+            // `Add(1)`: an action, made of the event's name and its values.
+            if let HirExpr::Ident { symbol, .. } = callee.as_ref() {
+                if let Some(event) = program
+                    .names
+                    .get(symbol)
+                    .filter(|_| program.is_event(*symbol))
+                {
+                    code.push(Inst::Const(crate::IrValue::String(event.clone())));
+                    for arg in args {
+                        emit_expr(arg, program, code);
+                    }
+                    code.push(Inst::Call {
+                        name: flux_std::ACTION.to_string(),
+                        argc: args.len() + 1,
+                    });
+                    return;
+                }
+            }
             // `after(ms, Tick, v…)`: the event goes by name.
             if let HirExpr::Ident { symbol, .. } = callee.as_ref() {
                 let timer = program

@@ -51,6 +51,9 @@ pub const METHOD_FNS: &[&str] = &[
     "\0bytes_slice",
     "\0to_text",
     "\0to_bytes",
+    // Not methods: only the library module `web` can call them.
+    "\0allowed_element",
+    "\0allowed_attribute",
 ];
 
 /// The ones that call a function argument; the VM runs them.
@@ -190,6 +193,17 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, ArithError>> {
             }),
             _ => None,
         },
+        "\0allowed_element" | "\0allowed_attribute" => {
+            let Value::String(text) = args.first()? else {
+                return None;
+            };
+            let check = if name == "\0allowed_element" {
+                crate::html::check_element(text)
+            } else {
+                crate::html::check_attribute(text)
+            };
+            Some(check.map(|()| Value::String(text.clone())))
+        }
         "\0to_bytes" => match args.first()? {
             Value::String(s) => ok(Value::Bytes(std::rc::Rc::new(s.as_bytes().to_vec()))),
             _ => None,

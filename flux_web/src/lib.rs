@@ -7,6 +7,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod abi;
+mod dom;
 mod page;
 
 pub use page::Page;

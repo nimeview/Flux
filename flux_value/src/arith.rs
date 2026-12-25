@@ -67,6 +67,8 @@ pub enum ArithError {
     InstanceHoldsItself = 16,
     /// A host function (`extern fn`) reported a failure.
     HostFailed = 17,
+    /// An element or attribute that could run code on a web page.
+    NotOnPage = 18,
 }
 
 impl ArithError {
@@ -88,6 +90,7 @@ impl ArithError {
             Self::ReactiveCycle => "a derived value depends on itself",
             Self::ReadBeforeInit => "a binding was read before its initial value was set",
             Self::HostFailed => "a host function failed",
+            Self::NotOnPage => "not allowed on a page",
             Self::InstanceHoldsItself => {
                 "an instance cannot hold itself, directly or through the instances it holds"
             }

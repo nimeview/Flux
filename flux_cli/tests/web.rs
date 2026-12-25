@@ -119,7 +119,7 @@ fn build_writes_the_page_and_leaves_other_files() {
 fn a_built_program_has_no_full_paths() {
     let project = Project::new(&[
         ("app/flux.toml", "[package]\nname = \"app\"\nentry = \"src/main.fl\"\n\n[dependencies]\nshapes = { path = \"../shapes\" }\n"),
-        ("app/src/main.fl", "import shapes { area }\n\nfn main() {\n    let _a = area(2)\n}\n"),
+        ("app/src/main.fl", "import shapes { area }\nimport web { Element, text }\n\nderived page: Element = text(\"{area(2)}\")\n"),
         ("shapes/flux.toml", "[package]\nname = \"shapes\"\nentry = \"lib.fl\"\n"),
         ("shapes/lib.fl", "pub fn area(n: Int) -> Int {\n    n * n\n}\n"),
         ("app/src/deep/x", ""),
@@ -134,7 +134,7 @@ fn a_built_program_has_no_full_paths() {
     let program = flux_driver::deserialize_program(&program).unwrap();
     let mut paths: Vec<_> = program.source_map.files.iter().map(|f| &f.1).collect();
     paths.sort();
-    assert_eq!(paths, ["app/src/main.fl", "shapes/lib.fl"]);
+    assert_eq!(paths, ["<flux>/web.fl", "app/src/main.fl", "shapes/lib.fl"]);
 }
 
 #[test]
@@ -148,6 +148,11 @@ fn build_refuses_what_would_not_work() {
             "extern fn ask() -> Int\n\nfn main() {\n    let _x = ask()\n}\n",
         ),
         ("index.html", "mine"),
+        (
+            "no_page.fl",
+            "import web { text }\n\nlet _x = text(\"a\")\n",
+        ),
+        ("number.fl", "import web { text }\n\nderived page = 5\n"),
     ]);
     let build = |rest: &[&'static str]| [&["build", "--target", "web"], rest].concat();
     project.fails(&build(&["main.fl", "--out", "."]), "own folder");
@@ -158,6 +163,11 @@ fn build_refuses_what_would_not_work() {
     project.fails(&build(&["files.fl"]), "not available on target `web`");
     project.fails(&build(&["ask.fl"]), "does not provide `ask`");
     project.fails(&build(&["nowhere.fl"]), "nowhere.fl");
+    project.fails(&build(&["no_page.fl"]), "found `no page`");
+    project.fails(
+        &build(&["number.fl"]),
+        "expected `page: Element`, found `Int`",
+    );
     project.fails(&["build", "--target", "cli", "main.fl"], "`web` only");
 
     fs::write(&project.runtime, "flux-web-runtime 0.0.1;").unwrap();

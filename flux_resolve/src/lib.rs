@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use flux_diagnostics::{span_to_miette, DiagnosticBag, FluxError, SourceFile, SourceId};
-use flux_std::{export_in_std_module, is_std_module, std_module_name};
+use flux_std::{export_in_std_module, flux_module, is_std_module, std_module_name};
 use flux_syntax::{
     has_module_extension, parse_program, with_module_extension, ImportDecl, Item, Program,
 };
@@ -317,7 +317,8 @@ impl ModuleLoader {
             // that name beside the importer is not imported (it once was,
             // which made a file `collections.fl` with `import collections`
             // import itself).
-            if std_module_name(&import.path).is_some() {
+            let written_in_flux = flux_module(&import.path);
+            if written_in_flux.is_some() || std_module_name(&import.path).is_some() {
                 let beside = base_dir.join(with_module_extension(
                     &import.path.replace('.', std::path::MAIN_SEPARATOR_STR),
                 ));
@@ -335,7 +336,17 @@ impl ModuleLoader {
                         },
                     );
                 }
-                targets.push(None);
+                let Some((file, contents)) = written_in_flux else {
+                    targets.push(None);
+                    continue;
+                };
+                self.load_recursive(
+                    Path::new(file),
+                    Some(contents),
+                    Some(import.span),
+                    diagnostics,
+                )?;
+                targets.push(Some(PathBuf::from(file)));
                 continue;
             }
             let Some(import_path) = resolve_import_path(

@@ -7,11 +7,16 @@ Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 ### Added
 
 - `flux_web`, a new crate, runs compiled programs in WebAssembly on the same VM: output, events, timers, and errors are those of `flux run`. `flux_driver::build_file` compiles a program without running it.
-- `flux build --target web` writes a folder that runs the program in a browser, for any server of files. `flux serve` shows it at `127.0.0.1:8000` and compiles it again at each load. Both need `flux_web.wasm`, which `scripts/build-web.sh` builds. What the program prints goes to the console; it cannot draw on the page yet.
+- `flux build --target web` writes a folder that runs the program in a browser, for any server of files. `flux serve` shows it at `127.0.0.1:8000` and compiles it again at each load. Both need `flux_web.wasm`, which `scripts/build-web.sh` builds. What the program prints goes to the console.
+- The library module `web`: a page is a value, `derived page: Element = column([text("{n}"), button("Add", Add(1))])`. The browser changes only what differs. A program that does not import it is compiled as before. In one that does, `Add(1)` with an event's name is an `Action`, sent when the button is pressed. There are no input fields yet.
+- The editor shows the type of a function imported from another module, and offers members after a dot in an unfinished line of a program that imports modules.
 
 ### Changed
 
 - `flux_std::platform` has the clocks and the output of the library. On `wasm32` the host must give them; before, `now()` and timers stopped the program there and `println` did nothing.
+
+- `web` is a library module, so `import web` no longer reads a file `web.fl` beside the program. The warning E035 says so where there is one.
+- Runtime traces name a method with its type, `Point.length`, not by its internal name.
 
 ### Removed
 

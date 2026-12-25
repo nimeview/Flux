@@ -5,6 +5,8 @@ use std::time::Duration;
 use flux_runtime::{ExecutionMode, Executor, Host, NodeKind};
 use flux_std::platform::{self, Stream};
 
+use crate::dom::{self, Change, Dom};
+
 /// A program and whether it still runs. A runtime error, `stop()`, or a bad
 /// result of `main` ends it; nothing runs after that.
 pub struct Page {
@@ -12,6 +14,10 @@ pub struct Page {
     /// The exit status `flux run` would give so far.
     status: i32,
     error: Option<String>,
+    /// The program's `page` as the browser shows it.
+    dom: Dom,
+    /// What the browser has yet to change.
+    changes: Vec<Change>,
 }
 
 impl Page {
@@ -26,11 +32,18 @@ impl Page {
             executor,
             status: 0,
             error: None,
+            dom: Dom::default(),
+            changes: Vec::new(),
         })
     }
 
     /// Runs `main`, if the program has one.
     pub fn start(&mut self) {
+        self.run_main();
+        self.draw();
+    }
+
+    fn run_main(&mut self) {
         if self.executor.function_arity("main") != Some(0) {
             return;
         }
@@ -68,10 +81,49 @@ impl Page {
             return;
         }
         self.executor.run_due_timers();
+        self.after_events();
+    }
+
+    /// The element `id` was pressed: sends the event of its action.
+    pub fn click(&mut self, id: u32) {
+        if !self.runs() {
+            return;
+        }
+        // One pressed just before it went away has none.
+        if let Some(action) = self.dom.click(id) {
+            self.executor.send_action(&action);
+            self.after_events();
+        }
+    }
+
+    fn after_events(&mut self) {
         if let Some(err) = self.executor.runtime_error() {
             let message = format!("{err:#}");
             self.fail(&message);
         }
+        self.draw();
+    }
+
+    /// Finds what differs between the program's page and the one shown. A
+    /// failed program's stays as it was.
+    fn draw(&mut self) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Some(page) = self.executor.get_value("page") {
+            self.dom.show(&page, &mut self.changes);
+            for warning in self.dom.warnings.drain(..) {
+                platform::write(Stream::Err, &format!("warning: {warning}\n"));
+            }
+        }
+    }
+
+    /// The changes since the last call, for `js/flux.js`; none when empty.
+    pub fn take_changes(&mut self) -> String {
+        if self.changes.is_empty() {
+            return String::new();
+        }
+        dom::to_json(&std::mem::take(&mut self.changes))
     }
 
     /// The module's values, as `flux run` prints them for a program without
@@ -134,6 +186,91 @@ mod tests {
         assert!(!page.runs());
         assert_eq!(value(&page, "n"), Some(3));
         assert_eq!(page.bindings(), "n = 3\n");
+    }
+
+    /// The number of the element made last.
+    fn last_element(changes: &str) -> u32 {
+        let at = changes.rfind("[\"new\",").expect("an element") + 7;
+        let number: String = changes[at..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        number.parse().unwrap()
+    }
+
+    const COUNTER: &str = "import web { Element, button }\nimport time { stop }\n\
+        event Add(k: Int)\nlet mut n = 0\n\
+        on Add(k) { n = 10 / (4 - n - k) }\non Add(k) { if k == 9 { stop() } }\n";
+
+    #[test]
+    fn clicks_send_their_events() {
+        let mut page = page(&format!(
+            "{COUNTER}derived page: Element = button(\"{{n}}\", Add(n + 2))\n"
+        ))
+        .unwrap();
+        page.start();
+        let first = page.take_changes();
+        assert!(first.contains(r#"["text",1,"0"]"#), "{first}");
+        let button = last_element(&first);
+        page.click(button + 1);
+        assert_eq!(page.take_changes(), "", "no such element");
+        page.click(button);
+        assert_eq!(page.take_changes(), r#"[["text",1,"5"]]"#);
+        // The action has the new value: 10 / (4 - 5 - 7) is -1.
+        page.click(button);
+        assert_eq!(page.take_changes(), r#"[["text",1,"-1"]]"#);
+        // 10 / (4 + 1 - 1) is 2, then 10 / (4 - 2 - 4) is -5.
+        page.click(button);
+        page.click(button);
+        assert_eq!(value(&page, "n"), Some(-5));
+        assert!(page.runs());
+    }
+
+    #[test]
+    fn a_failure_and_stop_end_the_clicks() {
+        for (k, status) in [(4, 1), (9, 0)] {
+            let mut page = page(&format!(
+                "{COUNTER}derived page: Element = button(\"{{n}}\", Add({k}))\n"
+            ))
+            .unwrap();
+            page.start();
+            let button = last_element(&page.take_changes());
+            page.click(button);
+            assert_eq!((page.runs(), page.status()), (false, status));
+            let changes = page.take_changes();
+            assert_eq!(changes.is_empty(), status == 1, "a failure leaves the page");
+            page.click(button);
+            assert_eq!(page.take_changes(), "");
+        }
+    }
+
+    /// A component's action goes to the instance that made it, and does not
+    /// keep it: once gone, its button does nothing.
+    #[test]
+    fn a_components_action_goes_to_its_instance() {
+        let mut page = page(
+            "import web { Element, Action, column, button }\n\
+             live fn Item(id: Int) {\n    pub let mut n = 0\n    event Add()\n\
+             \x20   on Add() { n = n + 1 }\n\
+             \x20   pub derived view: Element = button(\"{id}: {n}\", Add())\n}\n\
+             event Drop()\nlet mut items = [Item(1), Item(2)]\non Drop() { items = [] }\n\
+             derived total = items.map(|i| i.n).reduce(0, |a, b| a + b)\n\
+             derived page: Element = column([button(\"{total}\", Drop()), column(items.map(|i| i.view))])\n",
+        )
+        .unwrap();
+        page.start();
+        let last = last_element(&page.take_changes());
+        page.click(last);
+        let changes = page.take_changes();
+        assert!(
+            changes.contains(&format!("[\"text\",{last},\"2: 1\"]")),
+            "{changes}"
+        );
+        assert!(!changes.contains("1: "), "{changes}");
+        page.click(2);
+        assert_eq!(value(&page, "total"), Some(0));
+        page.click(last);
+        assert!(page.runs());
     }
 
     #[test]

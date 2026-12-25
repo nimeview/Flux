@@ -1,0 +1,23 @@
+// A counter on a web page: `flux serve flux_web/programs/pages/counter.fl`.
+import web { Element, column, row, heading, text, button }
+
+event Add(amount: Int)
+event Reset()
+
+let mut count = 0
+
+on Add(amount) {
+    count = count + amount
+}
+
+on Reset() {
+    count = 0
+}
+
+derived mood = if count < 0 { "below zero" } else { "fine" }
+
+derived page: Element = column([
+    heading(1, "Count: {count}"),
+    row([button("-", Add(-1)), button("+", Add(1)), button("Reset", Reset())]),
+    text(mood).class(if count < 0 { "low" } else { "ok" }),
+])

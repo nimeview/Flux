@@ -682,6 +682,29 @@ pub(crate) fn infer_expr(
             }
             let callee_ty = infer_expr(ctx, callee, types, names, source, diagnostics)?;
             match unwrap_value_type(&callee_ty) {
+                // `Add(1)`: the event to send later, an `Action`.
+                Type::Event(values) if ctx.action.is_some() => {
+                    if args.len() != values.len() {
+                        diagnostics.push(FluxError::TypeMismatch {
+                            expected: crate::check::count(values.len(), "value"),
+                            found: crate::check::count(args.len(), "value"),
+                            span: span_to_miette(*span),
+                            source_id: span.source,
+                        });
+                    }
+                    for (want, arg) in values.iter().zip(args) {
+                        super::builtins::check_arg(
+                            ctx,
+                            Some(arg),
+                            want,
+                            types,
+                            names,
+                            source,
+                            diagnostics,
+                        );
+                    }
+                    ctx.action.clone()
+                }
                 Type::Func { params, ret } => {
                     if params.len() != args.len() {
                         let name = match callee.as_ref() {

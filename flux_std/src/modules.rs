@@ -94,6 +94,20 @@ pub const STD_MODULES: &[(&str, &[&str])] = &[
     ("result", &["Ok", "Err"]),
 ];
 
+/// The library modules written in Flux: name, file, and contents. They load
+/// like a program's own modules, and only where they are imported.
+pub const FLUX_MODULES: &[(&str, &str, &str)] = &[("web", "<flux>/web.fl", include_str!("web.fl"))];
+
+/// The file and contents of the library module `import_path` if it is
+/// written in Flux.
+pub fn flux_module(import_path: &str) -> Option<(&'static str, &'static str)> {
+    let name = import_path.strip_prefix("stdlib.").unwrap_or(import_path);
+    FLUX_MODULES
+        .iter()
+        .find(|(module, ..)| *module == name)
+        .map(|&(_, file, contents)| (file, contents))
+}
+
 pub fn is_std_module(name: &str) -> bool {
     STD_MODULES.iter().any(|(m, _)| *m == name)
 }
@@ -130,7 +144,7 @@ pub enum Target {
     /// A command-line program: the whole library.
     #[default]
     Cli,
-    /// A web page (not buildable yet): no files, processes, environment,
+    /// A web page: no files, processes, environment,
     /// standard input, or command-line arguments.
     Web,
 }

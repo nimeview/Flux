@@ -1,5 +1,6 @@
 //! Flux standard library — builtin names and native implementations.
 
+pub mod html;
 mod io;
 mod math;
 pub mod methods;
@@ -9,8 +10,8 @@ pub mod platform;
 mod str_ext;
 
 pub use modules::{
-    available_on, export_in_std_module, is_std_module, module_available_on, set_target,
-    std_module_exports, std_module_name, target, Target, STD_MODULES,
+    available_on, export_in_std_module, flux_module, is_std_module, module_available_on,
+    set_target, std_module_exports, std_module_name, target, Target, STD_MODULES,
 };
 
 pub use flux_value::Value;
@@ -138,6 +139,10 @@ pub const SIDE_EFFECT_BUILTINS: &[&str] = &[
 /// The `time` functions that schedule events: the executor runs them, as
 /// they change its timers.
 pub const TIMER_FNS: &[&str] = &["after", "every", "cancel", "stop"];
+
+/// Makes an action, `Add(1)`: called with the event's name and its values.
+/// The executor runs it, as it knows the instance whose event it is.
+pub const ACTION: &str = "\0action";
 
 pub const HOF_FNS: &[&str] = &["map", "filter", "reduce"];
 

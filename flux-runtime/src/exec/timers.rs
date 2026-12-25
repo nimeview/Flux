@@ -110,6 +110,55 @@ impl Executor {
         }
     }
 
+    /// The instance `event`, named in the code that runs, belongs to, if it
+    /// is a component's own.
+    fn receiver_of(&self, event: &str) -> Option<u64> {
+        let own = self.live.member_events.contains_key(event);
+        self.receiver.filter(|_| own)
+    }
+
+    /// `Add(1)` as a value: an event to send later. Like a timer, it does
+    /// not keep its instance alive.
+    pub(super) fn make_action(&mut self, args: &[RuntimeValue]) -> RuntimeValue {
+        let Some((RuntimeValue::String(event), values)) = args.split_first() else {
+            self.raise(flux_value::ArithError::Internal);
+            return RuntimeValue::Unit;
+        };
+        let receiver = self
+            .receiver_of(event)
+            .map(|id| Box::new(RuntimeValue::int_i64(id as i64)));
+        RuntimeValue::user_struct(
+            flux_value::ACTION_TYPE,
+            flux_value::Fields::from_pairs([
+                ("event".into(), RuntimeValue::String(event.clone())),
+                ("receiver".into(), RuntimeValue::Option(receiver)),
+                ("values".into(), RuntimeValue::array(values.to_vec())),
+            ]),
+        )
+    }
+
+    /// Sends the event of `action` as one batch, unless its instance is gone
+    /// or the program called `stop()`.
+    pub fn send_action(&mut self, action: &RuntimeValue) {
+        let RuntimeValue::UserStruct(action) = action else {
+            return;
+        };
+        let (Some(RuntimeValue::String(event)), Some(RuntimeValue::Array(values))) =
+            (action.fields.get("event"), action.fields.get("values"))
+        else {
+            return;
+        };
+        let receiver = match action.fields.get("receiver") {
+            Some(RuntimeValue::Option(Some(id))) => id.as_int().map(|id| id as u64),
+            _ => None,
+        };
+        if self.timers.stopped || receiver.is_some_and(|id| !self.is_alive(id)) {
+            return;
+        }
+        let values = values.as_ref().clone();
+        self.with_receiver(receiver, |this| this.emit_values(event, values));
+    }
+
     /// `after`, `every`, `cancel`, and `stop`.
     pub(super) fn call_timer(&mut self, name: &str, args: &[RuntimeValue]) -> RuntimeValue {
         match name {
@@ -126,12 +175,7 @@ impl Executor {
                 let delay = Duration::from_millis(ms);
                 // `every(0, …)` would fire forever at one instant.
                 let period = (name == "every").then(|| delay.max(Duration::from_millis(1)));
-                let receiver = self
-                    .live
-                    .member_events
-                    .contains_key(event.as_str())
-                    .then_some(self.receiver)
-                    .flatten();
+                let receiver = self.receiver_of(event);
                 let timers = &mut self.timers;
                 timers.next_seq += 1;
                 let id = timers.next_seq as i64;

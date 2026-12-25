@@ -10,6 +10,7 @@ scripts/build-web.sh
 cargo build -q --locked --release -p flux_web --example pack
 
 wasm=target/release/flux_web.wasm
+node flux_web/js/page_test.mjs target/release/flux "$wasm"
 # binary_trees takes long and shows nothing the others do not.
 git ls-files '*.fl' | grep -v '^comparison/compute/binary_trees' |
     xargs node flux_web/js/compare.mjs target/release/flux target/release/examples/pack "$wasm"
