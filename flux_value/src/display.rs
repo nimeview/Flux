@@ -73,8 +73,9 @@ fn write_value(out: &mut String, value: &Value) {
             }
             out.push(')');
         }),
-        // An action is written like the event it sends: `Add(1)`.
-        Value::UserStruct(s) if &*s.type_name == ACTION_TYPE => {
+        // An action is written like the event it sends: `Add(1)`, or
+        // `Edit(1, _)` when a field gives the last value.
+        Value::UserStruct(s) if [ACTION_TYPE, TEXT_ACTION_TYPE].contains(&&*s.type_name) => {
             if let Some(Value::String(event)) = s.fields.get("event") {
                 out.push_str(&binding_display_name(event));
             }
@@ -85,6 +86,9 @@ fn write_value(out: &mut String, value: &Value) {
                         out.push_str(", ");
                     }
                     write_value(out, value);
+                }
+                if &*s.type_name == TEXT_ACTION_TYPE {
+                    out.push_str(if values.is_empty() { "_" } else { ", _" });
                 }
             }
             out.push(')');
@@ -162,6 +166,9 @@ pub const TUPLE_TYPE: &str = "\0tuple";
 /// The type name an action carries: fields `event`, `values`, and `receiver`,
 /// the number of the instance whose event it is.
 pub const ACTION_TYPE: &str = "\0action";
+
+/// The type of an action that waits for its last value, a text.
+pub const TEXT_ACTION_TYPE: &str = "\0text_action";
 
 /// The struct name a struct variant's fields carry (the compiler's
 /// `flux_hir::VARIANT_FIELDS`).

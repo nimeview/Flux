@@ -144,6 +144,10 @@ pub const TIMER_FNS: &[&str] = &["after", "every", "cancel", "stop"];
 /// The executor runs it, as it knows the instance whose event it is.
 pub const ACTION: &str = "\0action";
 
+/// Makes a text action, `Edit(1)`: one without its last value, which a
+/// field gives.
+pub const TEXT_ACTION: &str = "\0text_action";
+
 pub const HOF_FNS: &[&str] = &["map", "filter", "reduce"];
 
 pub fn is_hof(name: &str) -> bool {

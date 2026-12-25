@@ -55,7 +55,7 @@ fn a_page_is_a_value() {
          \x20   println(\"{part(1) == part(1)} {part(1) == part(2)} {text(\"a\") == text(\"b\")}\")\n\
          }\n",
         "Element { attributes: {\"class\": \"x y\", \"type\": \"button\"}, children: [], \
-         click: Some(Add(1)), key: \"\", tag: \"button\", text: \"b\" }\ntrue false false\n",
+         click: Some(Add(1)), key: \"\", tag: \"button\", text: \"b\", typed: None }\ntrue false false\n",
     );
 }
 
@@ -97,6 +97,56 @@ fn a_components_action_names_its_instance() {
          }\n",
         "false true true\n",
     );
+}
+
+/// An event without its last value, a text, waits for it.
+#[test]
+fn a_field_takes_an_event_without_its_text() {
+    prints(
+        "import io { println }\n\
+         import web { Action, TextAction, Element, input, checkbox }\n\
+         event Say(value: String)\nevent Edit(id: Int, value: String)\n\
+         fn edit(id: Int) -> TextAction { Edit(id) }\n\
+         fn sent() -> Action { Edit(1, \"a\") }\n\
+         fn main() {\n\
+         \x20   println(\"{Say()} {edit(1)} {sent()} {[1, 2].map(|i| Edit(i))}\")\n\
+         \x20   println(\"{edit(1) == Edit(1)} {edit(1) == edit(2)}\")\n\
+         \x20   println(\"{input(\"a\", edit(1)) == input(\"a\", Edit(1))}\")\n\
+         \x20   println(\"{checkbox(true, sent()) == checkbox(false, sent())}\")\n\
+         }\n",
+        "Say(_) Edit(1, _) Edit(1, \"a\") [Edit(1, _), Edit(2, _)]\ntrue false\ntrue\nfalse\n",
+    );
+    let with = |code: &str| {
+        format!(
+            "import web {{ button, input }}\nevent Two(a: String, b: String)\n\
+             event Add(n: Int)\non Two(a, b) {{ }}\non Add(n) {{ }}\nfn main() {{\n    {code}\n}}\n"
+        )
+    };
+    for (code, expected) in [
+        (
+            "let _b = input(\"x\", Add(1))",
+            "expected `TextAction`, found `Action`",
+        ),
+        (
+            "let _b = button(\"x\", Two(\"a\"))",
+            "expected `Action`, found `TextAction`",
+        ),
+        (
+            "let _b = input(\"x\", Add())",
+            "expected `1 value`, found `0 values`",
+        ),
+        (
+            "let _b = input(\"x\", Two())",
+            "expected `2 values`, found `0 values`",
+        ),
+        (
+            "let _b = input(\"x\", Two(1))",
+            "expected `String`, found `Int`",
+        ),
+        ("Two(\"a\")", "write `emit Two(…)`"),
+    ] {
+        fails("check", &with(code), &[expected]);
+    }
 }
 
 #[test]

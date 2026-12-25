@@ -20,7 +20,7 @@ These change only by a deliberate decision, recorded in the changelog:
 These may change or disappear, with no compatibility promise:
 
 - **`--jit`**, the Cranelift backend. It gives the same results as the VM. Code that has run for long is compiled to machine code, also from the middle of a loop; what would not gain stays on the VM. It is several times faster in numeric loops, recursion, arrays, and structs, less so with enums, and no faster in string and map work. `flux run --jit --verbose` shows what was compiled and how often it went back to the VM.
-- **`flux build --target web`** and **`flux serve`**, which run a program in a browser (see [Tools](./tools.md#flux-build)). The module `web` has buttons and links, but no input fields yet.
+- **`flux build --target web`** and **`flux serve`**, which run a program in a browser (see [Tools](./tools.md#flux-build)). The module `web` makes [pages](./web.md).
 - **`flux migrate`**, which rewrites older forms to the current syntax (see [Tools](./tools.md#flux-migrate)).
 
 ## Not there yet

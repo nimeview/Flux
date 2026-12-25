@@ -96,6 +96,17 @@ impl Page {
         }
     }
 
+    /// The text of the field `id` changed: sends the event of its action.
+    pub fn input(&mut self, id: u32, text: &str) {
+        if !self.runs() {
+            return;
+        }
+        if let Some(action) = self.dom.input(id) {
+            self.executor.send_text_action(&action, text);
+            self.after_events();
+        }
+    }
+
     fn after_events(&mut self) {
         if let Some(err) = self.executor.runtime_error() {
             let message = format!("{err:#}");
@@ -271,6 +282,33 @@ mod tests {
         assert_eq!(value(&page, "total"), Some(0));
         page.click(last);
         assert!(page.runs());
+    }
+
+    #[test]
+    fn a_field_sends_its_text() {
+        let mut page = page(
+            "import web { Element, column, input }\nimport time { stop }\n\
+             event Edit(row: Int, value: String)\nlet mut rows = [\"a\", \"b\"]\n\
+             on Edit(row, value) { rows[row] = value.to_upper()\n if value == \"\" { stop() } }\n\
+             derived page: Element = column(range(2).map(|i| input(rows[i], Edit(i))))\n\
+             import collections { range }\n",
+        )
+        .unwrap();
+        page.start();
+        let first = page.take_changes();
+        assert!(
+            first.contains(r#"["set",3,"value","b"],["input",3,true]"#),
+            "{first}"
+        );
+        page.input(3, "bé\"");
+        assert_eq!(page.take_changes(), r#"[["set",3,"value","BÉ\""]]"#);
+        page.input(1, "x");
+        page.click(3);
+        assert_eq!(page.take_changes(), "", "the column has no text action");
+        page.input(3, "");
+        assert_eq!(page.take_changes(), r#"[["set",3,"value",""]]"#);
+        page.input(3, "after stop");
+        assert_eq!(page.take_changes(), "");
     }
 
     #[test]

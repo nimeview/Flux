@@ -1,0 +1,87 @@
+// A to-do list on a web page: `flux serve flux_web/programs/pages/todo.fl`.
+import web { Element, column, row, heading, text, button, input, checkbox, element }
+
+event Typed(value: String)
+
+event Add
+
+event Remove(id: Int)
+
+event Show(filter: String)
+
+event ClearDone
+
+// One thing to do. Its actions go to this one only.
+live fn Item(number: Int, start: String) {
+    pub let id = number
+    let mut title = start
+    pub let mut done = false
+    event Toggle
+    event Rename(value: String)
+
+    on Toggle {
+        done = !done
+    }
+
+    on Rename(value) {
+        title = value
+    }
+
+    derived parts = [checkbox(done, Toggle()), input(title, Rename()), button("Remove", Remove(id))]
+    pub derived view: Element = row(parts).class(if done { "done" } else { "left" }).key("{id}")
+}
+
+let mut draft = ""
+
+let mut next_id = 1
+
+let mut items: [Item] = []
+
+let mut filter = "All"
+
+on Typed(value) {
+    draft = value
+}
+
+on Add {
+    if draft.trim() != "" {
+        items.push(Item(next_id, draft.trim()))
+        next_id += 1
+        draft = ""
+    }
+}
+
+on Remove(id) {
+    items = items.filter(|item| item.id != id)
+}
+
+on Show(choice) {
+    filter = choice
+}
+
+on ClearDone {
+    items = items.filter(|item| !item.done)
+}
+
+derived left = items.filter(|item| !item.done).len()
+
+derived shown = items.filter(|item| filter == "All" || item.done == (filter == "Done"))
+
+fn choice(name: String, chosen: Bool) -> Element {
+    button(name, Show(name)).class(if chosen { "chosen" } else { "other" })
+}
+
+derived field = input(draft, Typed()).attribute("placeholder", "What is to be done?")
+
+derived add = button("Add", Add()).attribute("type", "submit")
+
+// Enter in the field presses the button of type `submit`.
+derived form = element("form", [field, add]).class("row")
+
+derived list = column(shown.map(|item| item.view))
+
+derived filters = row(["All", "Left", "Done"].map(|name| choice(name, name == filter)))
+
+derived footer = row([text("{left} left"), button("Clear done", ClearDone())])
+
+derived page: Element = column([heading(1, "To do"), form, list, filters, footer])

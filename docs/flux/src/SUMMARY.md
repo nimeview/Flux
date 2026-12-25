@@ -18,6 +18,7 @@
 - [Handling failure](./errors.md)
 - [Closures, generics, and traits](./abstraction.md)
 - [Reactive programming](./reactive.md)
+- [Pages in the browser](./web.md)
 - [Modules and packages](./modules.md)
 - [Tools](./tools.md)
 - [The standard library](./stdlib.md)

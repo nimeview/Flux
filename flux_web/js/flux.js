@@ -3,6 +3,7 @@
 // there.
 
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 
 // `flux run` makes its stack longer as needed; a browser's cannot grow.
 const STACK_FULL =
@@ -42,9 +43,12 @@ export async function start(module, program, { write, show, done }) {
     done?.(status, broken ?? (wasm.flux_error() ? text() : null));
   };
 
-  // The address first: asking for room may move the memory.
-  const room = wasm.flux_room(program.length);
-  bytes(room, program.length).set(program);
+  const pass = (data) => {
+    // The address first: asking for room may move the memory.
+    const room = wasm.flux_room(data.length);
+    bytes(room, data.length).set(data);
+  };
+  pass(program);
   if (!call(() => wasm.flux_load())) {
     const error = broken ?? text();
     if (!broken) write(true, `error: ${error}\n`);
@@ -72,6 +76,10 @@ export async function start(module, program, { write, show, done }) {
     click(id) {
       run(() => wasm.flux_click(id));
     },
+    /// The text of the field with this number is now `text`.
+    input(id, text) {
+      run(() => (pass(encoder.encode(text)), wasm.flux_input(id)));
+    },
     /// The module's values, one `name = value` a line.
     bindings() {
       return call(() => (wasm.flux_bindings(), text()), "");
@@ -79,23 +87,84 @@ export async function start(module, program, { write, show, done }) {
   };
 }
 
+const isField = (element) => ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName);
+const isBox = (element) => element.type === "checkbox" || element.type === "radio";
+
+/// Shows `text` in a field. The cursor keeps its distance from the end, so
+/// that it stays in place when the program changes what was typed before it.
+function setText(field, text) {
+  // Only the visitor can choose a file.
+  if (field.value === text || field.type === "file") return;
+  const { selectionEnd: at, value } = field;
+  field.value = text;
+  // A field without a cursor, such as a date, has `null` or nothing here.
+  if (typeof at !== "number" || field.ownerDocument.activeElement !== field) return;
+  const now = Math.max(0, field.value.length - (value.length - at));
+  field.setSelectionRange(now, now);
+}
+
 /// The program's page inside `root`. `click(id)` is called when an element
 /// that sends an event is pressed: the innermost one, if it is in another.
-/// Returns the function that applies changes.
-export function view(root, click) {
+/// `input(id, text)` is called when the text of a field changes. Returns the
+/// function that applies changes.
+export function view(root, { click, input }) {
   const elements = new Map([[0, root]]);
   const numbers = new WeakMap();
   const clickable = new Set();
-  root.addEventListener("click", (event) => {
+  const typable = new Set();
+  // What the program says of its fields. A browser keeps what the visitor
+  // typed or checked apart from the attributes.
+  const texts = new Map();
+  const checked = new Set();
+  const settle = (id) => {
+    const field = elements.get(id);
+    if (!field || !isField(field)) return;
+    if (texts.has(id)) setText(field, texts.get(id));
+    if (isBox(field)) field.checked = checked.has(id);
+  };
+  // All of them each time: the program may not have taken what the visitor
+  // did, checking one of several choices unchecks another, and new options
+  // change what a list shows. `ids` are fields the program may say nothing of.
+  const settleAll = (ids) => new Set([...ids, ...texts.keys(), ...checked]).forEach(settle);
+  const sender = (event, actions) => {
     for (let at = event.target; at && at !== root; at = at.parentElement) {
-      if (at.disabled) return;
-      if (clickable.has(numbers.get(at))) return click(numbers.get(at));
+      if (at.disabled) return undefined;
+      if (actions.has(numbers.get(at))) return numbers.get(at);
     }
+    return undefined;
+  };
+  root.addEventListener("click", (event) => {
+    const id = sender(event, clickable);
+    if (id === undefined) return;
+    click(id);
+    settleAll([id]);
+  });
+  root.addEventListener("input", (event) => {
+    const id = sender(event, typable);
+    if (id === undefined) return;
+    input(id, event.target.value);
+    settleAll([id]);
+  });
+  // Without an address to send it to, sending a form would load the page
+  // again. Its button of type `submit` is pressed first, by Enter too.
+  root.addEventListener("submit", (event) => {
+    if (!event.target.hasAttribute("action")) event.preventDefault();
   });
   const forget = (element) => {
-    elements.delete(numbers.get(element));
-    clickable.delete(numbers.get(element));
+    const id = numbers.get(element);
+    [elements, clickable, typable, texts, checked].forEach((of) => of.delete(id));
     for (const child of element.children) forget(child);
+  };
+  // Fields that changed. They are set after the rest, as what a field accepts
+  // depends on its type, its limits, and its options.
+  let fields = [];
+  const property = (id, name, value) => {
+    if (!isField(elements.get(id)) || !["value", "checked"].includes(name)) return false;
+    if (name === "value") texts.set(id, value ?? "");
+    else if (value === null) checked.delete(id);
+    else checked.add(id);
+    fields.push(id);
+    return true;
   };
   const apply = {
     new(id, tag) {
@@ -104,8 +173,8 @@ export function view(root, click) {
       numbers.set(element, id);
     },
     text: (id, text) => (elements.get(id).textContent = text),
-    set: (id, name, value) => elements.get(id).setAttribute(name, value),
-    unset: (id, name) => elements.get(id).removeAttribute(name),
+    set: (id, name, value) => property(id, name, value) || elements.get(id).setAttribute(name, value),
+    unset: (id, name) => property(id, name, null) || elements.get(id).removeAttribute(name),
     put: (id, parent, before) =>
       elements.get(parent).insertBefore(elements.get(id), before ? elements.get(before) : null),
     remove(id) {
@@ -114,10 +183,13 @@ export function view(root, click) {
       forget(element);
     },
     click: (id, on) => (on ? clickable.add(id) : clickable.delete(id)),
+    input: (id, on) => (on ? typable.add(id) : typable.delete(id)),
   };
   return (changes) => {
     const focused = root.ownerDocument.activeElement;
     for (const [what, ...rest] of changes) apply[what](...rest);
+    settleAll(fields);
+    fields = [];
     // Moving an element takes the focus from it.
     if (focused?.isConnected && focused !== root.ownerDocument.activeElement) {
       focused.focus({ preventScroll: true });
@@ -183,7 +255,10 @@ async function startPage() {
     let failed = false;
     const page = await start(module, new Uint8Array(program), {
       write: (toErr, text) => (toErr ? err : out)(text),
-      show: view(pageRoot(), (id) => page.click(id)),
+      show: view(pageRoot(), {
+        click: (id) => page.click(id),
+        input: (id, text) => page.input(id, text),
+      }),
       done: (_status, error) => {
         out.flush();
         err.flush();

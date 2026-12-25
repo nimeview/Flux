@@ -43,6 +43,11 @@ pub enum Change {
         id: u32,
         on: bool,
     },
+    /// Whether typing in `id` sends an event.
+    Input {
+        id: u32,
+        on: bool,
+    },
 }
 
 /// The changes as JSON: `[["new", 1, "div"], …]`.
@@ -60,6 +65,7 @@ pub fn to_json(changes: &[Change]) -> String {
             Change::Place { id, .. } => ("put", id),
             Change::Remove { id } => ("remove", id),
             Change::Click { id, .. } => ("click", id),
+            Change::Input { id, .. } => ("input", id),
         };
         out += &format!("[\"{name}\",{id}");
         match change {
@@ -75,7 +81,7 @@ pub fn to_json(changes: &[Change]) -> String {
             Change::Place { parent, before, .. } => {
                 out += &format!(",{parent},{}", before.unwrap_or(0));
             }
-            Change::Click { on, .. } => out += &format!(",{on}"),
+            Change::Click { on, .. } | Change::Input { on, .. } => out += &format!(",{on}"),
             Change::Remove { .. } => {}
         }
         out.push(']');
@@ -106,6 +112,7 @@ struct Parts<'a> {
     attributes: &'a Map,
     children: &'a std::rc::Rc<Vec<Value>>,
     click: Option<&'a Value>,
+    typed: Option<&'a Value>,
 }
 
 /// `None` for a value that is no `Element`.
@@ -116,6 +123,10 @@ fn parts(element: &Value) -> Option<Parts<'_>> {
     let field = |name| element.fields.get(name);
     let text = |name| match field(name) {
         Some(Value::String(text)) => Some(text.as_str()),
+        _ => None,
+    };
+    let action = |name| match field(name) {
+        Some(Value::Option(action)) => Some(action.as_deref()),
         _ => None,
     };
     Some(Parts {
@@ -130,10 +141,8 @@ fn parts(element: &Value) -> Option<Parts<'_>> {
             Value::Array(children) => children,
             _ => return None,
         },
-        click: match field("click")? {
-            Value::Option(action) => action.as_deref(),
-            _ => return None,
-        },
+        click: action("click")?,
+        typed: action("typed")?,
     })
 }
 
@@ -156,6 +165,8 @@ pub struct Dom {
     last_id: u32,
     /// The action of each element that has one.
     clicks: HashMap<u32, Value>,
+    /// The text action of each field that has one.
+    inputs: HashMap<u32, Value>,
     /// What the program's author should know.
     pub warnings: Vec<String>,
 }
@@ -176,6 +187,11 @@ impl Dom {
         self.clicks.get(&id).cloned()
     }
 
+    /// The text action to send when the text of the field `id` changes.
+    pub fn input(&self, id: u32) -> Option<Value> {
+        self.inputs.get(&id).cloned()
+    }
+
     fn create(&mut self, element: &Value, changes: &mut Vec<Change>) -> Option<Node> {
         let new = parts(element)?;
         self.last_id += 1;
@@ -191,7 +207,7 @@ impl Dom {
             });
         }
         self.attributes(id, new.tag, None, new.attributes, changes);
-        self.set_click(id, new.click, changes);
+        self.set_actions(id, &new, changes);
         let children = self.children(id, Vec::new(), new.children, changes);
         Some(Node {
             id,
@@ -216,7 +232,7 @@ impl Dom {
             new.attributes,
             changes,
         );
-        self.set_click(node.id, new.click, changes);
+        self.set_actions(node.id, &new, changes);
         // Text replaces all inside, so it goes before elements that come and
         // after those that leave. No element has both.
         let text = (old.text != new.text).then(|| Change::Text {
@@ -282,17 +298,19 @@ impl Dom {
         }));
     }
 
-    fn set_click(&mut self, id: u32, action: Option<&Value>, changes: &mut Vec<Change>) {
-        let was = match action {
-            Some(action) => self.clicks.insert(id, action.clone()),
-            None => self.clicks.remove(&id),
-        };
-        if was.is_some() != action.is_some() {
-            changes.push(Change::Click {
-                id,
-                on: action.is_some(),
-            });
+    fn set_actions(&mut self, id: u32, new: &Parts, changes: &mut Vec<Change>) {
+        /// Whether the element has one now, if that is a change.
+        fn set(actions: &mut HashMap<u32, Value>, id: u32, action: Option<&Value>) -> Option<bool> {
+            let was = match action {
+                Some(action) => actions.insert(id, action.clone()),
+                None => actions.remove(&id),
+            };
+            (was.is_some() != action.is_some()).then_some(action.is_some())
         }
+        let click = set(&mut self.clicks, id, new.click);
+        changes.extend(click.map(|on| Change::Click { id, on }));
+        let input = set(&mut self.inputs, id, new.typed);
+        changes.extend(input.map(|on| Change::Input { id, on }));
     }
 
     /// Makes `shown`, the elements in `parent`, show `elements`.
@@ -345,6 +363,7 @@ impl Dom {
 
     fn forget(&mut self, node: &Node) {
         self.clicks.remove(&node.id);
+        self.inputs.remove(&node.id);
         for child in &node.children {
             self.forget(child);
         }
@@ -424,6 +443,7 @@ mod tests {
         attributes: std::collections::BTreeMap<String, String>,
         children: Vec<u32>,
         clicks: bool,
+        inputs: bool,
     }
 
     impl Model {
@@ -488,6 +508,10 @@ mod tests {
                         assert_ne!(self.at(id).clicks, on);
                         self.at(id).clicks = on;
                     }
+                    Change::Input { id, on } => {
+                        assert_ne!(self.at(id).inputs, on);
+                        self.at(id).inputs = on;
+                    }
                 }
             }
         }
@@ -496,8 +520,8 @@ mod tests {
             let shown = &self.elements[&id];
             let inside: String = shown.children.iter().map(|c| self.html(*c)).collect();
             format!(
-                "<{} {:?} {}>{}{inside}</>",
-                shown.tag, shown.attributes, shown.clicks, shown.text
+                "<{} {:?} {} {}>{}{inside}</>",
+                shown.tag, shown.attributes, shown.clicks, shown.inputs, shown.text
             )
         }
     }
@@ -512,7 +536,7 @@ mod tests {
         value: &str,
         attributes: &[(&str, &str)],
         children: Vec<Value>,
-        click: Option<Value>,
+        [click, typed]: [Option<Value>; 2],
     ) -> Value {
         let mut map = Map::default();
         for (name, value) in attributes {
@@ -525,14 +549,22 @@ mod tests {
             ("attributes", Value::Map(std::rc::Rc::new(map))),
             ("children", Value::array(children)),
             ("click", Value::Option(click.map(Box::new))),
+            ("typed", Value::Option(typed.map(Box::new))),
         ];
         let fields = flux_value::Fields::from_pairs(fields.map(|(n, v)| (n.into(), v)));
         Value::user_struct("__mod_1__Element", fields)
     }
 
     fn rows(keys: &[&str]) -> Value {
-        let row = |key: &&str| element("p", key, key, &[], vec![], None);
-        element("div", "", "", &[], keys.iter().map(row).collect(), None)
+        let row = |key: &&str| element("p", key, key, &[], vec![], [None, None]);
+        element(
+            "div",
+            "",
+            "",
+            &[],
+            keys.iter().map(row).collect(),
+            [None, None],
+        )
     }
 
     struct Random(u64);
@@ -558,7 +590,8 @@ mod tests {
                     attributes.push((name, self.pick(&["x", "y", "javascript:x"])));
                 }
             }
-            let click = (self.below(3) == 0).then(|| text(self.pick(&["A", "B"])));
+            let actions =
+                [3, 4].map(|n| (self.below(n) == 0).then(|| text(self.pick(&["A", "B"]))));
             let count = if depth == 0 { 0 } else { self.below(6) };
             let children: Vec<_> = (0..count).map(|_| self.element(depth - 1)).collect();
             let value = if children.is_empty() {
@@ -566,7 +599,7 @@ mod tests {
             } else {
                 ""
             };
-            element(tag, key, value, &attributes, children, click)
+            element(tag, key, value, &attributes, children, actions)
         }
     }
 
@@ -592,6 +625,8 @@ mod tests {
                 let clicks = model.elements.iter().filter(|(_, e)| e.clicks);
                 let clicks: HashSet<u32> = clicks.map(|(id, _)| *id).collect();
                 assert_eq!(clicks, dom.clicks.keys().copied().collect(), "seed {seed}");
+                let inputs = model.elements.values().filter(|e| e.inputs).count();
+                assert_eq!(inputs, dom.inputs.len(), "seed {seed}");
 
                 let mut again = Vec::new();
                 dom.show(&page, &mut again);
@@ -619,7 +654,7 @@ mod tests {
 
     #[test]
     fn a_forbidden_address_is_not_set() {
-        let link = |url| element("a", "", "x", &[("href", url)], vec![], None);
+        let link = |url| element("a", "", "x", &[("href", url)], vec![], [None, None]);
         let mut dom = Dom::default();
         let mut show = |url| {
             let mut changes = Vec::new();

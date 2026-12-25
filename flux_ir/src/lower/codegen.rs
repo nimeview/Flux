@@ -239,12 +239,17 @@ fn emit_expr(expr: &HirExpr, program: &HirProgram, code: &mut Vec<Inst>) {
                     .get(symbol)
                     .filter(|_| program.is_event(*symbol))
                 {
+                    let action = if program.waits_for_text(*symbol, args.len()) {
+                        flux_std::TEXT_ACTION
+                    } else {
+                        flux_std::ACTION
+                    };
                     code.push(Inst::Const(crate::IrValue::String(event.clone())));
                     for arg in args {
                         emit_expr(arg, program, code);
                     }
                     code.push(Inst::Call {
-                        name: flux_std::ACTION.to_string(),
+                        name: action.to_string(),
                         argc: args.len() + 1,
                     });
                     return;

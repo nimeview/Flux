@@ -117,9 +117,10 @@ impl Executor {
         self.receiver.filter(|_| own)
     }
 
-    /// `Add(1)` as a value: an event to send later. Like a timer, it does
-    /// not keep its instance alive.
-    pub(super) fn make_action(&mut self, args: &[RuntimeValue]) -> RuntimeValue {
+    /// `Add(1)` as a value: an event to send later, or one that waits for a
+    /// text, as `type_name` says. Like a timer, it does not keep its
+    /// instance alive.
+    pub(super) fn make_action(&mut self, type_name: &str, args: &[RuntimeValue]) -> RuntimeValue {
         let Some((RuntimeValue::String(event), values)) = args.split_first() else {
             self.raise(flux_value::ArithError::Internal);
             return RuntimeValue::Unit;
@@ -128,7 +129,7 @@ impl Executor {
             .receiver_of(event)
             .map(|id| Box::new(RuntimeValue::int_i64(id as i64)));
         RuntimeValue::user_struct(
-            flux_value::ACTION_TYPE,
+            type_name,
             flux_value::Fields::from_pairs([
                 ("event".into(), RuntimeValue::String(event.clone())),
                 ("receiver".into(), RuntimeValue::Option(receiver)),
@@ -140,6 +141,15 @@ impl Executor {
     /// Sends the event of `action` as one batch, unless its instance is gone
     /// or the program called `stop()`.
     pub fn send_action(&mut self, action: &RuntimeValue) {
+        self.send_with(action, None);
+    }
+
+    /// Sends the event of a text action with `text` as its last value.
+    pub fn send_text_action(&mut self, action: &RuntimeValue, text: &str) {
+        self.send_with(action, Some(RuntimeValue::string(text)));
+    }
+
+    fn send_with(&mut self, action: &RuntimeValue, last: Option<RuntimeValue>) {
         let RuntimeValue::UserStruct(action) = action else {
             return;
         };
@@ -155,7 +165,8 @@ impl Executor {
         if self.timers.stopped || receiver.is_some_and(|id| !self.is_alive(id)) {
             return;
         }
-        let values = values.as_ref().clone();
+        let mut values = values.as_ref().clone();
+        values.extend(last);
         self.with_receiver(receiver, |this| this.emit_values(event, values));
     }
 

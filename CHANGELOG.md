@@ -8,7 +8,7 @@ Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 
 - `flux_web`, a new crate, runs compiled programs in WebAssembly on the same VM: output, events, timers, and errors are those of `flux run`. `flux_driver::build_file` compiles a program without running it.
 - `flux build --target web` writes a folder that runs the program in a browser, for any server of files. `flux serve` shows it at `127.0.0.1:8000` and compiles it again at each load. Both need `flux_web.wasm`, which `scripts/build-web.sh` builds. What the program prints goes to the console.
-- The library module `web`: a page is a value, `derived page: Element = column([text("{n}"), button("Add", Add(1))])`. The browser changes only what differs. A program that does not import it is compiled as before. In one that does, `Add(1)` with an event's name is an `Action`, sent when the button is pressed. There are no input fields yet.
+- The library module `web`: a page is a value, `derived page: Element = column([text("{n}"), button("Add", Add(1))])`. The browser changes only what differs. A program that does not import it is compiled as before. In one that does, `Add(1)` with an event's name is an `Action`, sent when the button is pressed. `input(draft, Typed())` sends each change of its text as the event's last value, a `TextAction`; `checkbox`, and `.on_input` for `textarea` and `select`, are there too. The book has a chapter, [Pages in the browser](docs/flux/src/web.md).
 - The editor shows the type of a function imported from another module, and offers members after a dot in an unfinished line of a program that imports modules.
 
 ### Changed

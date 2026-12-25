@@ -119,6 +119,20 @@ impl HirProgram {
         self.web_module.map(|i| format!("__mod_{i}__{name}"))
     }
 
+    /// The declaration of the event `symbol`.
+    pub fn event(&self, symbol: SymbolId) -> Option<&HirEvent> {
+        self.items.iter().find_map(|item| match item {
+            HirItem::Event(event) if event.name == symbol => Some(event),
+            _ => None,
+        })
+    }
+
+    /// Whether a call of `event` with `count` values waits for the last one:
+    /// a `TextAction`.
+    pub fn waits_for_text(&self, event: SymbolId, count: usize) -> bool {
+        self.event(event).is_some_and(|e| count < e.fields.len())
+    }
+
     /// Whether `symbol` is an event, whose call as a value is an action.
     pub fn is_event(&self, symbol: SymbolId) -> bool {
         let symbol = self.symbols.get(&symbol);

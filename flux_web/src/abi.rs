@@ -78,6 +78,13 @@ pub extern "C" fn flux_click(id: u32) {
     with_page((), |page| page.click(id));
 }
 
+/// The text of the field with this number is now the one in the room.
+#[no_mangle]
+pub extern "C" fn flux_input(id: u32) {
+    let text = with(|state| std::mem::take(&mut state.room));
+    with_page((), |page| page.input(id, &String::from_utf8_lossy(&text)));
+}
+
 /// Makes the changes to the page since the last call the text; 0 when there
 /// are none.
 #[no_mangle]

@@ -682,9 +682,12 @@ pub(crate) fn infer_expr(
             }
             let callee_ty = infer_expr(ctx, callee, types, names, source, diagnostics)?;
             match unwrap_value_type(&callee_ty) {
-                // `Add(1)`: the event to send later, an `Action`.
+                // `Add(1)`: the event to send later, an `Action`. Without
+                // its last value, when that is a text, a `TextAction`.
                 Type::Event(values) if ctx.action.is_some() => {
-                    if args.len() != values.len() {
+                    let waits =
+                        args.len() + 1 == values.len() && values.last() == Some(&Type::String);
+                    if args.len() != values.len() && !waits {
                         diagnostics.push(FluxError::TypeMismatch {
                             expected: crate::check::count(values.len(), "value"),
                             found: crate::check::count(args.len(), "value"),
@@ -703,7 +706,11 @@ pub(crate) fn infer_expr(
                             diagnostics,
                         );
                     }
-                    ctx.action.clone()
+                    if waits {
+                        ctx.text_action.clone()
+                    } else {
+                        ctx.action.clone()
+                    }
                 }
                 Type::Func { params, ret } => {
                     if params.len() != args.len() {

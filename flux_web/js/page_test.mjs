@@ -1,5 +1,5 @@
-// Runs the counter on `flux_web.wasm` in Node, with a stand-in for the
-// browser's document, and presses its buttons. Called by
+// Runs the counter and the to-do list on `flux_web.wasm` in Node, with a
+// stand-in for the browser's document, presses and types. Called by
 // scripts/check-web.sh:  node page_test.mjs FLUX WASM
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -17,8 +17,13 @@ class Element {
   children = [];
   parentElement = null;
   #text = "";
+  value = "";
+  checked = false;
   constructor(tag, ownerDocument) {
-    Object.assign(this, { tag, ownerDocument });
+    Object.assign(this, { tag, ownerDocument, tagName: tag.toUpperCase() });
+  }
+  get type() {
+    return this.attributes.get("type");
   }
   set textContent(text) {
     for (const child of [...this.children]) child.remove();
@@ -62,13 +67,24 @@ const load = async (source) => {
     let page;
     const written = [];
     const ends = [];
-    const show = view(root, (id) => page.click(id));
+    const show = view(root, {
+      click: (id) => page.click(id),
+      input: (id, text) => page.input(id, text),
+    });
     page = await start(
       await WebAssembly.compile(fs.readFileSync(wasm)),
       fs.readFileSync(path.join(dir, "app.flxc")),
       { write: (_toErr, text) => written.push(text), show, done: (status, error) => ends.push([status, error]) },
     );
-    return { root, written, ends, press: (element) => root.on_click({ target: element }) };
+    const press = (element) => {
+      if (element.type === "checkbox") element.checked = !element.checked;
+      root.on_click({ target: element });
+    };
+    const type = (element, text) => {
+      element.value = text;
+      root.on_input({ target: element });
+    };
+    return { root, written, ends, press, type };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -93,4 +109,57 @@ assert.equal(`${counter.root}`, drawn(-1, "low", "below zero"));
 assert.equal(counter.root.children[0].children[0], heading, "the same elements stay");
 assert.deepEqual(counter.written, []);
 assert.ok(counter.ends.every(([status, error]) => status === 0 && error === null));
-console.log("the counter works on a stand-in page");
+
+const todo = await load(fileURLToPath(new URL("../programs/pages/todo.fl", import.meta.url)));
+const [, form, list, filters, footer] = todo.root.children[0].children;
+const [draft, add] = form.children;
+const titles = () => list.children.map((row) => row.children[1].value);
+const boxes = () => list.children.map((row) => row.children[0].checked);
+const enter = (title) => {
+  todo.type(draft, title);
+  assert.equal(draft.value, title);
+  todo.press(add);
+};
+["one", "  ", "два 🎉", "three"].forEach(enter);
+assert.equal(draft.value, "", "the program emptied the field");
+assert.deepEqual(titles(), ["one", "два 🎉", "three"]);
+const second = list.children[1];
+todo.press(second.children[0]);
+assert.deepEqual(boxes(), [false, true, false]);
+assert.ok(`${footer}`.includes("2 left"));
+todo.press(filters.children[1]);
+assert.deepEqual(titles(), ["one", "three"]);
+todo.press(filters.children[0]);
+assert.deepEqual([titles(), boxes()], [["one", "два 🎉", "three"], [false, true, false]]);
+todo.type(list.children[2].children[1], "3");
+const third = list.children[2];
+todo.press(list.children[0].children[2]);
+assert.equal(list.children[1], third, "a row stays itself when another goes");
+todo.press(footer.children[1]);
+assert.deepEqual([titles(), boxes()], [["3"], [false]]);
+assert.ok(todo.ends.every(([status, error]) => status === 0 && error === null));
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flux-fields-"));
+try {
+  fs.writeFileSync(
+    path.join(dir, "main.fl"),
+    `import web { Element, column, input, checkbox }
+event Digits(value: String)
+event Never
+let mut digits = "1"
+on Digits(value) { if value.parse_int().is_ok() { digits = value } }
+derived page: Element = column([input(digits, Digits()), checkbox(true, Never()), checkbox(false, Never())])
+`,
+  );
+  const fields = await load(path.join(dir, "main.fl"));
+  const [number, on, off] = fields.root.children[0].children;
+  fields.type(number, "12");
+  fields.type(number, "12x");
+  assert.equal(number.value, "12", "what the program did not take is gone");
+  fields.press(on);
+  fields.press(off);
+  assert.deepEqual([on.checked, off.checked], [true, false]);
+} finally {
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+console.log("the counter and the to-do list work on a stand-in page");

@@ -81,17 +81,22 @@ The page is the value `page` of the main file. When it changes, only what differ
 | `heading(level, value)` | a heading, from 1 to 6 |
 | `column(children)`, `row(children)` | elements one under another, or side by side |
 | `button(label, action)` | a button |
+| `input(value, action)` | a field that shows `value` and sends its new text |
+| `checkbox(checked, action)` | a box, checked or not |
 | `link(label, url)`, `image(url, description)` | a link, a picture |
 | `element(tag, children)` | any other element of HTML |
 | `.class(name)`, `.attribute(name, value)` | the element with one more class, or with an attribute |
 | `.on_click(action)` | the element, sending an event when pressed |
+| `.on_input(action)` | the element, sending its text when it changes; for `textarea` and `select` |
 | `.key(name)` | the element as a named row of a list: it stays itself when rows come, go, or move |
 
 `Add(1)` is an `Action` here: the event is sent when the button is pressed. Write `emit Add(1)` to send it now. A component's action goes to the instance that made it, and does nothing once that instance is gone. If one element with an action is inside another, the inner one takes the press.
 
+`input` and `.on_input` take a `TextAction`: an event without its last value, a `String`, which the field gives. `Edit(3)` is one for `event Edit(row: Int, value: String)`. A field always shows its `value`, and a box its `checked`: what the program does not take is undone. [Pages in the browser](./web.md) explains all of this with examples.
+
 Text is always shown as text. The elements `script`, `style`, `iframe`, `object`, `embed`, `base`, `meta`, and `link`, and the attributes `on…` and `srcdoc`, are a runtime error. An address must be relative or start with `http:`, `https:`, or `mailto:` (`data:image/` works for pictures); any other is left out, with a warning in the console.
 
-Under `flux run` and `flux test` a page is a value like any other, so tests can compare pages without a browser. In a browser it goes into the element with `id="page"` if your own `index.html` has one, and otherwise at the end of the document. There are no input fields yet.
+Under `flux run` and `flux test` a page is a value like any other, so tests can compare pages without a browser. In a browser it goes into the element with `id="page"` if your own `index.html` has one, and otherwise at the end of the document.
 
 ## flux explain
 

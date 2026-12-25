@@ -643,15 +643,19 @@ A component's timer for one of its own events sends it to that instance. For exa
 
 ### Pages: the module `web`
 
-`web` is written in Flux and loads only where it is imported. It exports the types `Element` and `Action`, the functions `text`, `heading`, `column`, `row`, `button`, `link`, `image`, and `element`, and the methods `class`, `attribute`, `on_click`, and `key` of `Element`. All of them only make values, on every target.
+`web` is written in Flux and loads only where it is imported. It exports the types `Element`, `Action`, and `TextAction`, the functions `text`, `heading`, `column`, `row`, `button`, `input`, `checkbox`, `link`, `image`, and `element`, and the methods `class`, `attribute`, `on_click`, `on_input`, and `key` of `Element`. All of them only make values, on every target.
 
 In a program that imports `web`, an event called as a value, `Add(1)`, is an `Action`: the event with its values, to be sent later. It sends nothing itself, so a derived value may make one. The values are checked as in `emit`. Two actions are equal when the event, the values, and the instance are. An action used as a statement is an error, "write `emit Add(…)`". Without `web`, calling an event is **E023** as before.
+
+An event called with all its values but the last, when that is a `String`, is a `TextAction`: `Edit(3)` for `event Edit(row: Int, value: String)`. The number of values alone decides, wherever the call stands. It is shown as `Edit(3, _)`. The field it is given to sends the event with its new text as the last value, at each change.
 
 An action of a component's own event goes to the instance that made it. It does not keep the instance alive, and is skipped once the instance is gone or after `stop()`. Each action sent is one batch.
 
 An element or attribute that could run code is the runtime error "not allowed on a page": `script`, `style`, `iframe`, `object`, `embed`, `base`, `meta`, `link`, and any name but lower-case letters, digits, and `-`; attributes `on…`, `srcdoc`, and other such names.
 
-With `flux build --target web` the main file of such a program must declare `page` with type `Element`; that binding counts as used (no E015). The browser shows it after `main`, and again after each batch of events. Elements keep their identity by place among the siblings with the same tag and key.
+With `flux build --target web` the main file of such a program must declare `page` with type `Element`; that binding counts as used (no E015). The browser shows it after `main`, and again after each batch of events. A field (`input`, `textarea`, `select`) shows its attributes `value` and `checked` at all times: after an event it goes back to them if the program did not take the change. A form without an `action` attribute is not sent.
+
+Elements keep their identity by place among the siblings with the same tag and key.
 
 ### Host functions: `extern fn`
 

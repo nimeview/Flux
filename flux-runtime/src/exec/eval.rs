@@ -126,7 +126,10 @@ impl Executor {
             return self.call_timer(name, args);
         }
         if name == flux_std::ACTION {
-            return self.make_action(args);
+            return self.make_action(flux_value::ACTION_TYPE, args);
+        }
+        if name == flux_std::TEXT_ACTION {
+            return self.make_action(flux_value::TEXT_ACTION_TYPE, args);
         }
         if flux_std::is_builtin_fn(name) {
             return self.call_library(name, args);

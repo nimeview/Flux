@@ -45,7 +45,7 @@ cd my_app
 | Command | What it does |
 |---|---|
 | `flux run [file]` | compile and run |
-| `flux build --target web [file]` | make a web page that runs the program (experimental) |
+| `flux build --target web [file]` | make a [web page](docs/flux/src/web.md) of the program (experimental) |
 | `flux serve [file]` | show that page on this computer (experimental) |
 | `flux check [file]` | check without running |
 | `flux explain E001` | explain a diagnostic code |

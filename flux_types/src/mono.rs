@@ -1434,7 +1434,12 @@ fn infer_mono_type(
                 return None;
             };
             if program.is_event(*symbol) {
-                return resolve_type_name(&program.web_type("Action")?, program);
+                let name = if program.waits_for_text(*symbol, args.len()) {
+                    "TextAction"
+                } else {
+                    "Action"
+                };
+                return resolve_type_name(&program.web_type(name)?, program);
             }
             let name = program.names.get(symbol).map(String::as_str)?;
             match name {

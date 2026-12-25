@@ -838,7 +838,7 @@ pub(super) fn check_stmt(
             let found = infer_expr(ctx, expr, scope, names, source, diagnostics);
             // `Add(1)` for `emit Add(1)` would do nothing. As the last line
             // of a function that returns one, it is the result.
-            if let (HirExpr::Call { callee, span, .. }, Some(action)) = (expr, &ctx.action) {
+            if let (HirExpr::Call { callee, span, .. }, Some(_)) = (expr, &ctx.action) {
                 let event = match callee.as_ref() {
                     HirExpr::Ident { symbol, .. } => match scope.get(symbol) {
                         Some(Type::Event(_)) => crate::check::util::lookup_name(names, *symbol),
@@ -847,7 +847,7 @@ pub(super) fn check_stmt(
                     _ => None,
                 };
                 let result = ctx.fn_return.borrow().as_ref().map(unwrap_value_type);
-                if let Some(event) = event.filter(|_| result.as_ref() != Some(action)) {
+                if let Some(event) = event.filter(|_| result != found) {
                     let event = flux_value::binding_display_name(event);
                     let event = event.rsplit('.').next().unwrap_or(&event);
                     diagnostics.push(FluxError::TypeMismatchWithHelp {

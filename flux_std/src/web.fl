@@ -17,6 +17,12 @@ pub struct Action {
     event: String,
 }
 
+/// An event that waits for its last value, the text of a field: `Edit(1)`
+/// for `event Edit(id: Int, value: String)`.
+pub struct TextAction {
+    event: String,
+}
+
 /// A part of a page.
 pub struct Element {
     tag: String,
@@ -25,6 +31,7 @@ pub struct Element {
     attributes: Map[String, String],
     children: [Element],
     click: Option[Action],
+    typed: Option[TextAction],
 }
 
 fn made(tag: String, value: String, children: [Element]) -> Element {
@@ -35,6 +42,7 @@ fn made(tag: String, value: String, children: [Element]) -> Element {
         attributes: Map::new(),
         children: children,
         click: None,
+        typed: None,
     }
 }
 
@@ -61,6 +69,18 @@ pub fn row(children: [Element]) -> Element {
 /// A button that sends `action` when it is pressed.
 pub fn button(label: String, action: Action) -> Element {
     made("button", label, []).attribute("type", "button").on_click(action)
+}
+
+/// A field that shows `value` and sends `action` with the new text at each
+/// change of it.
+pub fn input(value: String, action: TextAction) -> Element {
+    made("input", "", []).attribute("value", value).on_input(action)
+}
+
+/// A box that is checked or not and sends `action` when it is pressed.
+pub fn checkbox(checked: Bool, action: Action) -> Element {
+    let box = made("input", "", []).attribute("type", "checkbox").on_click(action)
+    if checked { box.attribute("checked", "") } else { box }
 }
 
 /// A link to `url`.
@@ -96,6 +116,13 @@ impl Element {
     fn on_click(self, action: Action) -> Element {
         let mut out = self
         out.click = Some(action)
+        out
+    }
+
+    /// Sends `action` with the new text at each change of the field.
+    fn on_input(self, action: TextAction) -> Element {
+        let mut out = self
+        out.typed = Some(action)
         out
     }
 

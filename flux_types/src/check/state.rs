@@ -86,6 +86,8 @@ pub struct TypeCheckContext {
     pub(crate) captured_call_sites: std::collections::HashSet<flux_diagnostics::Span>,
     /// The type of an action, in a program that imports `web`.
     pub(crate) action: Option<Type>,
+    /// The type of an action that waits for its last value, a text.
+    pub(crate) text_action: Option<Type>,
     pub(crate) deferred_writes: HashMap<flux_diagnostics::Span, flux_diagnostics::FluxError>,
     /// Where each symbol is declared, for diagnostics about pattern bindings.
     pub(crate) symbol_spans: HashMap<SymbolId, flux_diagnostics::Span>,
@@ -283,9 +285,10 @@ impl TypeCheckContext {
         ctx.extension_sources = program.extension_sources.clone();
         ctx.builtin_ids = program.builtin_ids.clone();
         ctx.file_imports = program.file_imports.clone();
-        ctx.action = program
-            .web_type("Action")
-            .and_then(|name| ctx.user_type(&name).cloned());
+        let web_type = |name: &str| ctx.user_type(&program.web_type(name)?).cloned();
+        let (action, text_action) = (web_type("Action"), web_type("TextAction"));
+        ctx.action = action;
+        ctx.text_action = text_action;
         ctx.builtin_symbols = program
             .symbols
             .iter()
