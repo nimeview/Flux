@@ -32,6 +32,7 @@ Flux 0.7 brings programs to the browser: pages are reactive values, and a progra
 - `flux fmt` no longer moves a comment between two methods of an `impl` into the body of one of them, nor a comment in a value `if` into a loop inside it.
 - `flux fmt` no longer drops the comments after a raw string that contains `\` before its closing quote or a single `"`.
 - `flux fmt` no longer takes exponential time on nested `match` expressions that do not fit on a line.
+- `serde_json`, `url`, and `rustix` are updated to versions without the security advisories reported for them.
 
 ## [0.6.0] - 2026-12-25
 
