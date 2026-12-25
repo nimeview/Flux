@@ -80,7 +80,10 @@ fn parse_binary(tokens: [Token], at: Int, ops: String, next: fn([Token], Int) ->
         match op_at(tokens, left.next, ops) {
             Some(o) => {
                 let right = next(tokens, left.next + 1)?
-                left = Parsed { expr: Bin(BinOp { op: o, left: left.expr, right: right.expr }), next: right.next }
+                left = Parsed {
+                    expr: Bin(BinOp { op: o, left: left.expr, right: right.expr }),
+                    next: right.next,
+                }
             },
             None => {
                 going = false

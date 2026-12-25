@@ -386,7 +386,7 @@ A final `if … else` statement used as a function's value still requires exact 
 
 `break` and `continue` must be inside a `while` or `for` body in the same function. They can be inside an `if`, a block, or a `match` arm within the loop, but cannot cross a closure boundary. Using either outside a loop, including in `act fn main`, is E000: "`break` outside a loop: it must be inside a `while` or `for` body" (or the same message for `continue`). Move it into a loop or use `return` to leave the function.
 
-Statements are separated by newlines. To put two on one line, separate them with `;`, which has no other meaning. A comma may follow the last element of any list, so `[1, 2, 3,]` is fine; `flux fmt` removes such commas and puts each statement on its own line.
+Statements are separated by newlines. To put two on one line, separate them with `;`, which has no other meaning. A comma may follow the last element of any list, so `[1, 2, 3,]` is fine; `flux fmt` keeps such a comma only in a list broken over lines, and puts each statement on its own line.
 
 A line starting with `-` is an error, rather than a subtraction from the line above. End the previous line with the operator if you mean to continue it:
 

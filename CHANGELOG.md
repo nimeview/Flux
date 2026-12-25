@@ -13,6 +13,8 @@ Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 
 ### Changed
 
+- `flux fmt` breaks expressions that do not fit in 100 columns: arrays, tuples, call arguments, and struct fields go one per line with a comma after the last, a chain of method calls gets a line per call, and a long value `if` uses blocks. Before, only `match` was broken, and everything else was joined into one line of any length. The width of a `match` now includes what stands before it on its line. Running `flux fmt --check` on code formatted by 0.6 can therefore report long lines.
+- `flux fmt` keeps comments between the items of a list and the method calls of a chain, where it refused the file before.
 - `flux_std::platform` has the clocks and the output of the library. On `wasm32` the host must give them; before, `now()` and timers stopped the program there and `println` did nothing.
 
 - `web` is a library module, so `import web` no longer reads a file `web.fl` beside the program. The warning E035 says so where there is one.
@@ -21,6 +23,12 @@ Notable changes to Flux. The versioning policy is in [`RELEASE.md`](RELEASE.md).
 ### Removed
 
 - `flux wasm`, a stub that always failed, and the crate `flux_wasm`.
+
+### Fixed
+
+- `flux fmt` no longer moves a comment between two methods of an `impl` into the body of one of them, nor a comment in a value `if` into a loop inside it.
+- `flux fmt` no longer drops the comments after a raw string that contains `\` before its closing quote or a single `"`.
+- `flux fmt` no longer takes exponential time on nested `match` expressions that do not fit on a line.
 
 ## [0.6.0] - 2026-12-25
 

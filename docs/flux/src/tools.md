@@ -70,7 +70,10 @@ on Add(amount) {
     count = count + amount
 }
 
-derived page: Element = column([heading(1, "Count: {count}"), row([button("-", Add(-1)), button("+", Add(1))])])
+derived page: Element = column([
+    heading(1, "Count: {count}"),
+    row([button("-", Add(-1)), button("+", Add(1))]),
+])
 ```
 
 The page is the value `page` of the main file. When it changes, only what differs changes in the browser. A program that imports `web` needs a `page: Element` to be built; one that does not only writes to the console.
@@ -156,13 +159,48 @@ flux fmt app.fl --write  # rewrite it
 flux fmt app.fl --check  # exit 1 if it would change
 ```
 
-There are no options, so all Flux code looks the same. A `match` stays on one line when it fits in 100 columns. Number spellings such as `1_000` and `0xff` are kept.
+There are no options, so all Flux code looks the same. Number spellings such as `1_000` and `0xff` are kept.
 
-A value `if` chain with statements in any branch uses block layout throughout. A plain chain stays on one line with `else if`; `else { if … }` becomes `else if …`. A one-statement arm written on the arm's line (`=> emit E()`, `=> n += 1`) stays there; a block arm stays a block, even with one statement; an empty block arm prints `{}`.
+An expression stays on one line when the line fits in 100 columns. Otherwise the outermost part that can be broken is, and then each part that still does not fit:
 
-The formatter keeps `//` comments between statements in functions and handlers: on their own line, after a statement on the same line, or before the closing brace. Comments on their own lines are re-indented.
+- An array, a tuple, the arguments of a call or `emit`, and the fields of a struct literal or `with` go one per line, with a comma after the last. A last argument that needs several lines itself, such as an array or a closure, starts on the line of the call: `column([`, `xs.map(|x| match x {`.
+- A chain of two or more method calls gets a line for each call. After a list that is broken, the calls stay behind its closing brackets if they fit: `]).class("page")`.
+- A `match` gets a line for each arm, and a value `if` a block for each branch.
 
-A comment inside an expression, such as between array elements, is still refused: "fmt cannot preserve a comment inside an expression yet; move it to its own line; the file was left unchanged". Move it to a line between statements.
+```flux
+import io { println }
+
+struct Reading {
+    place: String,
+    degrees: Float
+}
+
+const readings = [
+    Reading { place: "roof", degrees: 21.5 },
+    Reading { place: "cellar", degrees: 11.0 }, // the coldest
+    Reading { place: "kitchen", degrees: 23.25 },
+]
+
+fn main() {
+    let warm = readings
+        .filter(|reading| reading.degrees > 20.0)
+        .map(|reading| "{reading.place}: {reading.degrees}")
+        .join(", ")
+    println(warm)
+}
+```
+
+```output
+roof: 21.5, kitchen: 23.25
+```
+
+Code that was broken by hand and fits on one line is joined again. Lines are not broken at operators, inside strings, or in the parameters of a function, so such a line can stay longer than 100 columns.
+
+A value `if` chain with statements in any branch uses block layout throughout. A plain chain that fits stays on one line with `else if`; `else { if … }` becomes `else if …`. A one-statement arm written on the arm's line (`=> emit E()`, `=> n += 1`) stays there; a block arm stays a block, even with one statement; an empty block arm prints `{}`.
+
+The formatter keeps `//` comments between statements, between the members of an `impl` or `live fn`, between the items of a list, and between the method calls of a chain: on their own line, at the end of a line, or before the closing bracket. Comments on their own lines are re-indented. A list or chain with a comment inside is always broken over lines.
+
+A comment elsewhere in an expression, such as between the operands of `+` or the arms of a `match`, is still refused: "fmt cannot preserve a comment inside an expression yet; move it between statements or list items; the file was left unchanged".
 
 ## flux migrate
 

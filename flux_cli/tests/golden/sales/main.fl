@@ -72,8 +72,16 @@ fn sort_by(items: [Total], before: fn(Total, Total) -> Bool) -> [Total] {
 fn totals(sales: [Sale]) -> [Total] {
     let mut by_region: Map[String, Total] = map_new()
     for sale in sales {
-        let so_far = if map_has(by_region, sale.region) { by_region[sale.region] } else { Total { region: sale.region, amount: 0.0, units: 0 } }
-        by_region[sale.region] = Total { region: sale.region, amount: so_far.amount + sale.quantity as Float * sale.price, units: so_far.units + sale.quantity }
+        let so_far = if map_has(by_region, sale.region) {
+            by_region[sale.region]
+        } else {
+            Total { region: sale.region, amount: 0.0, units: 0 }
+        }
+        by_region[sale.region] = Total {
+            region: sale.region,
+            amount: so_far.amount + sale.quantity as Float * sale.price,
+            units: so_far.units + sale.quantity,
+        }
     }
     map(map_keys(by_region), |key: String| by_region[key])
 }

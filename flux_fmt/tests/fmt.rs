@@ -115,11 +115,10 @@ fn keeps_comments_between_statements() {
     );
 }
 
-/// A comment inside an expression has no place yet: refuse, keep the file.
+/// A comment between the parts of a sum has no place yet: refuse, keep the file.
 #[test]
 fn refuses_rather_than_dropping_a_comment_inside_an_expression() {
-    let input =
-        "fn f() -> Int {\n    let y = [\n        1, // one\n        2,\n    ]\n    y[0]\n}\n";
+    let input = "fn f() -> Int {\n    let y = 1 + // one\n        2\n    y\n}\n";
     let err = format_source(input).expect_err("refuses");
     assert!(format!("{:?}", err.errors).contains("inside an expression"));
 }

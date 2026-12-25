@@ -4,4 +4,4 @@ version = 1
 [[package]]
 name = "settings"
 path = "deps/settings"
-checksum = "sha256:56388b55012e0ed353ca2bccadaedefe453c89cf525b46154ad6ec69ca0193ca"
+checksum = "sha256:ac44c940977c0ecaa268fa6e212e26932ece7d1b240309d6683da0d3897473ab"

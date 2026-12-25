@@ -15,8 +15,16 @@ struct Stats[T] {
 fn insert[T: Ord](tree: Tree[T], x: T) -> Tree[T] {
     match tree {
         Leaf => Node { value: x, left: Leaf, right: Leaf },
-        Node { value, left, right } if x < value => Node { value: value, left: insert(left, x), right: right },
-        Node { value, left, right } if x > value => Node { value: value, left: left, right: insert(right, x) },
+        Node { value, left, right } if x < value => Node {
+            value: value,
+            left: insert(left, x),
+            right: right,
+        },
+        Node { value, left, right } if x > value => Node {
+            value: value,
+            left: left,
+            right: insert(right, x),
+        },
         Node { value, left, right } => Node { value: value, left: left, right: right }
     }
 }

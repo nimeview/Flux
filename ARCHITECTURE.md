@@ -37,7 +37,7 @@ parse → HIR → monomorphize → typecheck → resolve method calls → IR →
 | `flux_jit` | Cranelift JIT: hot bytecode to machine code | `native/` |
 | `flux_std` | Standard library builtins + I/O | `lib.rs`, `io.rs` |
 | `flux_resolve` | Multi-file import resolution | `lib.rs` |
-| `flux_fmt` | Source formatter (AST → source) | `lib.rs` |
+| `flux_fmt` | Source formatter (AST → source) | `lib.rs`, `expr.rs` (line breaking), `comments.rs` |
 | `flux_lsp` | LSP server (diagnostics, hover, completion, format, symbols, rename) | `server.rs`, `analysis.rs` |
 | `flux_web` | Runs compiled programs in a browser: the VM on `wasm32`, and its JavaScript | `page.rs`, `dom.rs`, `abi.rs`, `js/flux.js` |
 | `flux_diagnostics` | Spans, miette error types E000–E036 | `error.rs`, `lib.rs` |
